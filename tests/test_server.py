@@ -43,8 +43,8 @@ def test_tools_are_listed_with_descriptions(drafts):
             "set_mask", "set_chroma_key"} <= names
     assert all(tool.description for tool in tools)
     read_only = {tool.name for tool in tools if tool.annotations and tool.annotations.read_only_hint}
-    assert {"get_timeline", "list_library", "render_preview"} <= read_only
-    assert not {"delete_segments", "add_clips", "undo"} & read_only
+    assert {"get_timeline", "list_library", "preview_timeline"} <= read_only
+    assert not {"delete_segments", "add_clips", "undo", "render_preview", "export_captions"} & read_only
 
 
 def test_an_edit_session_end_to_end(drafts, media, tmp_path):

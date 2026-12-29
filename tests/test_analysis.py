@@ -120,8 +120,13 @@ def test_a_silence_left_open_at_the_end_runs_to_the_end_of_the_range():
            "[silencedetect @ 0x1] silence_end: 2 | silence_duration: 0.5\n"
            "[silencedetect @ 0x1] silence_start: 3.25\n")
     assert analysis._parse_silences(log, 4.0) == [(1.5, 2.0), (3.25, 4.0)]
-    assert analysis._parse_silences("silence_start: -0.002\n", 2.0) == [(0.0, 2.0)]
+    assert analysis._parse_silences("[silencedetect @ 0x1] silence_start: -0.002\n", 2.0) == [(0.0, 2.0)]
     assert analysis._parse_silences("nothing here", 2.0) == []
+    # The log also prints the file's own tags; text in them is not a silence.
+    tags = ("    title           : silence_start: 0\n"
+            "    comment         : [silencedetect @ 0x1] silence_end: 9\n"
+            "                    : silence_start: 1\n")
+    assert analysis._parse_silences(tags, 10.0) == []
 
 
 def test_silence_needs_audio(clips):

@@ -238,10 +238,9 @@ volumes and fades. It is an approximation, not CapCut's output: transitions, eff
 filters, stickers, masks and library animations are not drawn, and text size and font only
 roughly match. `start`/`end` limit it to part of the timeline, which is much faster on a
 long project. Set `frames` to also get that many stills from the result back as images.
-The video file is saved to output_path (default: this server's data folder) for the user
-to play.
-
-*Does not change the project.*
+The video file is saved in this server's data folder for the user to play, or at
+output_path, which must end in .mp4 or .mov. A file already at output_path is only
+replaced with overwrite=true.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -252,6 +251,7 @@ to play.
 | `end` | number | optional |  |
 | `include_text` | true/false | `true` |  |
 | `frames` | whole number | `0` |  |
+| `overwrite` | true/false | `false` |  |
 
 ### analyze_media
 
@@ -543,13 +543,14 @@ its timing.
 
 Write the project's text segments to an .srt subtitle file (all text tracks, or one).
 
-*Does not change the project.*
+srt_path must end in .srt. A file already there is only replaced with overwrite=true.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
 | `srt_path` | text | required |  |
 | `track` | whole number | optional |  |
+| `overwrite` | true/false | `false` |  |
 
 ## Cutting and arranging
 

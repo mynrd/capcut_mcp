@@ -40,8 +40,16 @@ def _stamp(seconds: float) -> str:
     return f"{millis // 3_600_000:02d}:{millis // 60_000 % 60:02d}:{millis // 1000 % 60:02d},{millis % 1000:03d}"
 
 
-def export_srt(project: Project, path: str, track: int | None = None) -> int:
-    """Write a project's text segments to an .srt file. Returns how many cues were written."""
+def export_srt(project: Project, path: str, track: int | None = None, overwrite: bool = False) -> int:
+    """Write a project's text segments to an .srt file. Returns how many cues were written.
+
+    The caller chooses the place and the project's text is the content, so this could otherwise
+    be used to put a script where the system runs it, or to wreck a file: only an .srt file is
+    written, and an existing file is replaced only with overwrite.
+    """
+    out = Path(path).expanduser()
+    if out.suffix.lower() != ".srt":
+        raise CapCutError(f"Captions are written as an .srt file. Give a path ending in .srt, not '{out.name}'.")
     tracks = project.tracks("text") if track is None else [project.track("text", track)]
     cues = []
     for text_track in tracks:
@@ -53,9 +61,13 @@ def export_srt(project: Project, path: str, track: int | None = None) -> int:
     if not cues:
         raise CapCutError("There is no text on the timeline to export.")
     cues.sort()
-    out = Path(path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        "\n".join(f"{i}\n{_stamp(a)} --> {_stamp(b)}\n{text}\n" for i, (a, b, text) in enumerate(cues, 1)),
-        encoding="utf-8")
+    try:
+        # "x" refuses anything already at that place, a link to another file included.
+        with open(out, "w" if overwrite else "x", encoding="utf-8") as file:
+            file.write("\n".join(f"{i}\n{_stamp(a)} --> {_stamp(b)}\n{text}\n"
+                                 for i, (a, b, text) in enumerate(cues, 1)))
+    except FileExistsError:
+        raise CapCutError(f"{out} already exists. Give another name, or set overwrite=true to "
+                          "replace it.") from None
     return len(cues)

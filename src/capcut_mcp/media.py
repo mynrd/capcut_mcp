@@ -154,7 +154,11 @@ def extract_frame(path: str | os.PathLike, seconds: float, out: Path,
     """Save one frame of a video (or a copy of a photo) as an image.
 
     `width` scales the frame; None keeps the original size. The format follows `out`'s extension.
+    The path often comes from a project file, so it must be a file on this computer: FFmpeg
+    would otherwise fetch an address given in its place.
     """
+    if not Path(path).is_file():
+        raise CapCutError(f"File not found: {path}")
     out.parent.mkdir(parents=True, exist_ok=True)
     command = [_tool("ffmpeg"), "-nostdin", "-v", "error", "-y"]
     if Path(path).suffix.lower() not in IMAGE_EXTENSIONS:

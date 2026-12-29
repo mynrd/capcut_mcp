@@ -97,6 +97,19 @@ def _root_content(folder: Path) -> Path | None:
     return max(found, key=lambda f: f.stat().st_mtime) if found else None
 
 
+def _timeline_folder(folder: Path, timeline_id) -> Path | None:
+    """The folder of one timeline under Timelines/, or None when there is no such folder.
+
+    The id is read from the project's own files, and a project may have been made by someone
+    else. It is only used when it is a plain folder name: a path in its place ("../..", or a
+    full path) would make the server write to, or move, a folder outside the project.
+    """
+    if not isinstance(timeline_id, str) or not timeline_id.strip(". ") or _INVALID_NAME.search(timeline_id):
+        return None
+    nested = folder / "Timelines" / timeline_id
+    return nested if nested.is_dir() else None
+
+
 def _content_files(folder: Path) -> list[Path]:
     """Every copy of the timeline CapCut keeps for a project (root, plus Timelines/<id>/).
 
@@ -106,11 +119,11 @@ def _content_files(folder: Path) -> list[Path]:
     index = folder / "Timelines" / "project.json"
     if index.is_file():
         try:
-            main = json.loads(index.read_text(encoding="utf-8")).get("main_timeline_id")
+            listed = json.loads(index.read_text(encoding="utf-8"))
         except ValueError:
-            main = None
-        nested = folder / "Timelines" / main if main else None
-        if nested and nested.is_dir():
+            listed = None
+        nested = _timeline_folder(folder, listed.get("main_timeline_id")) if isinstance(listed, dict) else None
+        if nested:
             present = [nested / name for name in CONTENT_NAMES if (nested / name).is_file()]
             files += present or [nested / file.name for file in files]
     return files
@@ -1839,11 +1852,12 @@ def _renew_timeline_id(folder: Path) -> None:
         index = json.loads(index_path.read_text(encoding="utf-8"))
     except ValueError:
         return
-    old = index.get("main_timeline_id")
-    if not old or not (folder / "Timelines" / old).is_dir():
+    old = index.get("main_timeline_id") if isinstance(index, dict) else None
+    current = _timeline_folder(folder, old)
+    if current is None:
         return
     new = schema.new_id()
-    (folder / "Timelines" / old).rename(folder / "Timelines" / new)
+    current.rename(folder / "Timelines" / new)
     index.update(id=schema.new_id(), main_timeline_id=new)
     for timeline in index.get("timelines", []):
         if timeline.get("id") == old:

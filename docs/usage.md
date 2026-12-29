@@ -117,7 +117,8 @@ volume keyframes with `set_keyframes`.
 your computer; `list_fonts` shows those. If the subtitle file was timed against footage that starts later
 on the timeline, give an offset: "shift the subtitles by 4.5 seconds".
 
-`export_captions` writes the project's text back out as an `.srt` file.
+`export_captions` writes the project's text back out as an `.srt` file. It does not replace a
+file that is already there unless you ask it to.
 
 ### Framing
 

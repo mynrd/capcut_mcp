@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Security
+
+An assistant can be talked into a tool call by text it reads in a web page or a file, and a
+project may have been made by someone else and copied into CapCut's folder. Neither could be
+relied on before; these are closed:
+
+- **`export_captions` and `render_preview` could write over any file, and were marked
+  read-only**, which some clients run without asking. Both are now marked as writing a file.
+  `export_captions` only writes a path ending in `.srt`, `render_preview` one ending in `.mp4`
+  or `.mov`, and a file already there is replaced only with the new `overwrite=true`.
+- **A project file could add filters to the preview's FFmpeg filter graph** through a
+  background colour, and a filter can read and write files. Colours read from a project must
+  now be plain hex.
+- **A project file could point its timeline folder outside the project**, so that saving wrote
+  a `draft_content.json` into another folder and `duplicate_project` moved that folder. The
+  timeline id is now only used as a plain folder name.
+- **A project's media path was handed to FFmpeg unchecked** by `preview_timeline`,
+  `freeze_frame` and the cover picture, so an address in its place was fetched. Only a file on
+  this computer is opened.
+- A playback speed in a project file that is not a usable number made `render_preview` run
+  until memory ran out.
+- `cut_silence` and `analyze_media` could be told where the silences are by text in a media
+  file's own tags.
+- `transcribe_media` and `auto_captions` took any folder or repository as `model`. Only
+  Whisper's own model names are loaded.
+
 ### Added
 
 - `add_voiceover`: text to speech with the voices built into Windows, free and offline. It

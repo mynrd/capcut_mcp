@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -54,6 +55,20 @@ def _quote(path: str | Path) -> str:
     """
     text = str(path).replace("\\", "/").replace(":", "\\:")
     return "'" + text.replace("'", "'\\\\\\''") + "'"
+
+
+_HEX_COLOUR = re.compile(r"[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?")
+
+
+def _colour(value) -> str | None:
+    """A colour from the project file as FFmpeg's 0xRRGGBB[AA], or None when it is not one.
+
+    The project file is not trusted, it may have been made by someone else. Anything but hex
+    digits here would be read by FFmpeg as more of the filter graph, and a filter can read and
+    write files.
+    """
+    text = str(value or "").lstrip("#")
+    return "0x" + text if _HEX_COLOUR.fullmatch(text) else None
 
 
 def _font(material: dict, bold: bool) -> str | None:
@@ -118,7 +133,15 @@ def _value(keys: dict, name: str, static: float, shift: float = 0.0) -> str:
 
 
 def _atempo(speed: float) -> list[str]:
-    """atempo only accepts 0.5 to 2 per step, so larger changes are chained."""
+    """atempo only accepts 0.5 to 2 per step, so larger changes are chained.
+
+    The speed is read from the project file. One that is not a usable number (negative,
+    infinite) would never reach the 0.5 to 2 range and the loops below would not end, so it
+    plays at normal speed, and the rest is held to the range the editing tools allow.
+    """
+    if not math.isfinite(speed) or speed <= 0:
+        speed = 1.0
+    speed = min(max(speed, 0.1), 100.0)
     steps = []
     while speed > 2.0:
         steps.append("atempo=2.0")
@@ -294,7 +317,9 @@ class _Graph:
         if not canvas:
             return None
         if canvas.get("type") == "canvas_color" and canvas.get("color"):
-            colour = "0x" + canvas["color"].lstrip("#")
+            colour = _colour(canvas["color"])
+            if colour is None:
+                return None
             self.graph.append(f"[{self.last}]drawbox=x=0:y=0:w=iw:h=ih:color={colour}:t=fill"
                               f":enable='{shown}'[f{self.count}]")
             self.last = f"f{self.count}"
@@ -358,10 +383,10 @@ class _Graph:
                     stroke_rgb = strokes[0].get("content", {}).get("solid", {}).get("color", [0, 0, 0])
                     options += [f"borderw={max(1, round(pixels * float(strokes[0].get('width', 0.08)) * 0.6))}",
                                 "bordercolor=0x" + "".join(f"{round(c * 255):02X}" for c in stroke_rgb)]
-                if material.get("background_style") and material.get("background_color"):
+                box = _colour(material.get("background_color"))
+                if material.get("background_style") and box:
                     options += ["box=1", f"boxborderw={max(2, pixels // 4)}",
-                                f"boxcolor=0x{material['background_color'].lstrip('#')}"
-                                f"@{float(material.get('background_alpha', 1.0)):.2f}"]
+                                f"boxcolor={box}@{float(material.get('background_alpha', 1.0)):.2f}"]
                 options.append(f"enable='{self.shown(*window)}'")
                 self.graph.append(f"[{self.last}]drawtext={':'.join(options)}[t{number}]")
                 self.last = f"t{number}"

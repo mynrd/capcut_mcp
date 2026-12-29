@@ -82,7 +82,10 @@ def detect_silence(path, *, start: float = 0.0, end: float | None = None,
     }
 
 
-_SILENCE_EVENT = re.compile(r"silence_(start|end):\s*([-+0-9.eE]+|-?inf|nan)")
+# Only lines the filter itself logs. The same log also carries the file's own tags (title,
+# comment), and a file must not be able to announce silences, and so cuts, through those.
+_SILENCE_EVENT = re.compile(
+    r"^\[silencedetect @ [^\]\n]*\] silence_(start|end):\s*([-+0-9.eE]+|-?inf|nan)", re.MULTILINE)
 
 
 def _parse_silences(stderr: str, span: float) -> list[tuple[float, float]]:
@@ -361,11 +364,15 @@ def _whisper_model(model: str, device: str, compute: str):
     if not transcription_available():
         raise CapCutError(_install_hint())
     try:
-        from faster_whisper import WhisperModel
+        from faster_whisper import WhisperModel, available_models
     except Exception as exc:  # installed but broken, e.g. a native library failed to load
         raise CapCutError(
             f"faster-whisper is installed but could not be loaded ({exc}). Reinstall it with "
             "`uv sync --extra transcribe` in the capcut-mcp server's folder.") from exc
+    # The name would otherwise also be taken as a folder or as any repository to download from.
+    known = available_models()
+    if model not in known:
+        raise CapCutError(f"{model!r} is not a Whisper model. Use one of: {', '.join(known)}.")
     try:
         return WhisperModel(model, device=device, compute_type=compute)
     except Exception as exc:
