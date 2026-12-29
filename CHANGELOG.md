@@ -28,8 +28,90 @@ relied on before; these are closed:
 - `transcribe_media` and `auto_captions` took any folder or repository as `model`. Only
   Whisper's own model names are loaded.
 
+### Fixed
+
+- **Subtitles whose lines touch were refused.** A caption was placed by its start and its
+  length, which rounds to the frame grid twice, so a caption could run one frame into the next
+  one that begins exactly where it ends, as the lines of most `.srt` files do. Both ends are
+  now put on the grid on their own, and a line that begins up to 0.1 seconds before the
+  previous one ends starts where that one ends.
+- **An edit could write over work done in CapCut meanwhile.** A long edit (captions from
+  speech, a voice-over) read the project, and if the project was opened, changed and closed in
+  CapCut before it finished, the older copy was written over it. The save is now refused, and
+  nothing is lost.
+- **`undo` did not notice restyling done in CapCut.** Only clips coming and going counted as a
+  change made there. A new text colour, another frame size or a moved keyframe now count too,
+  so that work is kept as a checkpoint before an undo takes it back.
+- **A cancelled `batch` could leave the project locked** until the server was restarted.
+- **A freeze frame could replace another freeze frame's picture**: two files with the same
+  name frozen at the same moment shared one still. The frames shown by `extract_frames` and
+  `preview_timeline` could be mixed up the same way.
+- **A freeze frame ignored its clip's framing.** A small overlay in a corner became a
+  full-size still while held. The still now takes the clip's position, size, rotation,
+  opacity, mirroring and crop. Frozen at a clip's very end, it holds the last frame of the
+  clip, not the first one after it.
+- **`replace_media` dropped the clip's crop.**
+- **A time shown by `get_timeline` could not always be given back.** Clips are chained in
+  whole microseconds, so three 31-frame clips end at 3.099999s, shown as 3.1; inserting or
+  cutting at 3.1 landed one microsecond inside the next clip. A time within a quarter of a
+  frame of where a segment begins or ends now means that place.
+- **A sped-up clip could come out one frame too long**, and a split near the end of a sped-up
+  clip could leave a piece with a place on the timeline and no footage. `check_project`
+  reports such a piece in a project that already has one.
+- **`duck_audio` with `fade=0` lost the dip**: the music slid down through the speech and
+  stayed down.
+- **`fade_segment` refused a fade in and a fade out that together fill the clip.**
+- **Audio fades could be longer than their clip** after a trim, a split or a speed change.
+- **A checkpoint named "auto ..." could be removed** together with the checkpoints `undo`
+  makes by itself.
+- **A duplicated project kept the original's id in CapCut's mirror files**, which the server
+  then stopped keeping up to date.
+- **Highlighted words:** highlighting every word was reported as none, and taking the
+  highlight away from such a text left it in the highlight's colour.
+- **A word spoken across a cut was captioned twice**, once in each clip.
+- `cut_silence` counted the pieces of the whole track, and its advice named a parameter that
+  does not exist.
+- A misspelt key in a clip, caption or keyframe (`source_strat`) was ignored silently, and a
+  number that is not a number (`NaN`) was written into the project file. Both are refused.
+- `trim_segment` with both `source_end` and `duration`, `delete_segments` with nothing to
+  delete and `set_transform` with nothing to change are refused instead of doing something
+  else or nothing.
+- A check for a running CapCut that fails is taken as "running", not as "not running".
+- `copy_segment` copies a mask that is stored in two lists under one id from both.
+
+### Changed
+
+- **Only the main video track ripples by itself.** `trim_segment`, `delete_segments` and
+  `set_speed` used to move the later segments on any track unless told not to, so deleting one
+  caption pulled every later caption out of step with the speech. Left to themselves they now
+  ripple on the main video track only, as CapCut's timeline does. `ripple=true` or `false`
+  still decides it either way.
+- **A frame size given to `create_project` stays.** A project created as 1080x1920 used to
+  take the size of the first clip added, so landscape footage quietly made it landscape.
+  Without a size the project still takes the first clip's, as one started in CapCut does.
+- An edit that changes nothing saves nothing and uses no undo step. The reply says so.
+- Replies to edits carry the note about an unconfirmed CapCut version, `cut_range` returns the
+  segments on either side of the cut, `add_transition` the length the transition got, and a
+  mirrored clip shows as `flipped`.
+- A stored version is written whole or not at all, and a checkpoint saved again under the same
+  name replaces the old one only once the new one is stored.
+
 ### Added
 
+- `get_transcript`: what is said on a track of the project, in timeline time. It follows every
+  clip's trimming, position and speed, so a sentence's times go straight into `cut_range`.
+- `shift_segments`: moves everything on a track, or on all tracks, earlier or later by the same
+  amount; with a start time it opens or closes a gap there.
+- `batch`: a step can use what an earlier step returned (`"$intro.segments[0].id"`), so a clip
+  can be added, framed and faded in one undo step. `dry_run=true` runs a batch without saving
+  and reports what `check_project` would say about the result.
+- `update_text` and `set_transform` take a track instead of a segment: every caption restyled
+  or moved in one call.
+- `set_transform` with `fit="fill"` sizes a clip to cover the whole frame, `fit="fit"` goes
+  back to the whole picture.
+- `auto_captions`: `max_words` for word-by-word captions and `uppercase`.
+- `split_segment` takes several times at once.
+- `set_speed` takes the length a clip should last, as another way to give the speed.
 - `add_voiceover`: text to speech with the voices built into Windows, free and offline. It
   speaks text as one clip, or reads the captions on a text track aloud: one clip per sentence,
   each starting with its first caption, spoken faster where it would run into the next one.

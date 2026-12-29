@@ -49,15 +49,24 @@ All times are seconds, with decimals.
   into the file".
 - **Keyframe time** counts from the start of the segment being animated.
 
-Times are snapped to the project's frame rate.
+Times are snapped to the project's frame rate. A time that is all but where a segment begins or
+ends means that place, so a time shown by `get_timeline` can be given straight back to an edit.
 
 ### Ripple
 
-Segments on one track never overlap. When an edit changes a segment's length or removes it,
-`ripple=true` (the default for most tools) moves the later segments on **that track** so they
-stay adjacent. Other tracks do not move. After shortening the main track, check that text and
-audio still line up, or use `cut_range` with `all_tracks=true`, which removes the same stretch
-of time from every track at once.
+Segments on one track never overlap. When an edit changes a segment's length or removes it, a
+ripple moves the later segments on **that track** so they stay adjacent. Other tracks do not
+move.
+
+Left to themselves, `trim_segment`, `delete_segments` and `set_speed` ripple on the **main video
+track only**, which is how CapCut's own timeline behaves: the main track closes up, while
+captions, music and overlays keep their times. Deleting one caption does not pull the later
+ones out of step with the speech. Say `ripple=true` or `ripple=false` to decide it yourself.
+
+After shortening the main track, check that text and audio still line up, or use `cut_range`
+with `all_tracks=true`, which removes the same stretch of time from every track at once.
+`shift_segments` does the opposite: it moves a whole track earlier or later, or with a start
+time and `all_tracks=true` opens room in the middle of the edit.
 
 ### Position and size
 
@@ -65,7 +74,8 @@ Position uses `x` and `y` from -1 to 1 with `0, 0` at the centre of the frame. `
 edge and `y=1` the top edge. Subtitles sit at about `y=-0.75`.
 
 `scale=1` is the size at which a clip is fitted to the frame; `0.5` is half that. `rotation` is
-in degrees, clockwise. `opacity` runs from 0 (invisible) to 1.
+in degrees, clockwise. `opacity` runs from 0 (invisible) to 1. `fit="fill"` on `set_transform`
+works out the scale at which a clip covers the whole frame, and `fit="fit"` goes back.
 
 ## Example requests
 
@@ -74,8 +84,9 @@ in degrees, clockwise. `opacity` runs from 0 (invisible) to 1.
 > Create a vertical CapCut project called "Episode 7" and add every shot in
 > `D:\footage\episode-7\renders` in order.
 
-Claude calls `create_project`, `probe_media` and `add_clips`. The frame size follows the first
-clip, so vertical footage gives a vertical project. `set_canvas` changes the frame size later.
+Claude calls `create_project`, `probe_media` and `add_clips`. A frame size that is asked for
+("vertical", "1080 by 1920") stays; without one the project takes the size of the first clip.
+`set_canvas` changes the frame size later.
 
 ### Let Claude look before cutting
 
@@ -92,8 +103,9 @@ file is silent or loud and where the picture cuts, and with the optional speech 
 > tracks. Move the last clip to the front.
 
 `trim_segment`, `cut_range` with `all_tracks=true`, and `arrange_track`. `split_segment` cuts
-one clip in two so each part can be treated on its own, and `move_segment` puts a segment at
-another time or on another track.
+one clip in two, or at several times at once, so each part can be treated on its own.
+`move_segment` puts a segment at another time or on another track, and `shift_segments` moves
+everything on a track by the same amount: "bring all the captions 0.3 seconds forward".
 
 ### Sound
 
@@ -117,6 +129,11 @@ volume keyframes with `set_keyframes`.
 your computer; `list_fonts` shows those. If the subtitle file was timed against footage that starts later
 on the timeline, give an offset: "shift the subtitles by 4.5 seconds".
 
+> Make all the captions bigger and yellow, and move them up a little.
+
+`update_text` and `set_transform` take a text track instead of one segment, so every caption on
+it changes in one call.
+
 `export_captions` writes the project's text back out as an `.srt` file. It does not replace a
 file that is already there unless you ask it to.
 
@@ -126,6 +143,11 @@ file that is already there unless you ask it to.
 > Crop the phone screenshot to its middle third. Put the logo in the top right at 20% size.
 
 `set_background`, `crop_segment`, and `add_clips` on track 1 followed by `set_transform`.
+
+> Make the landscape clips fill the vertical frame instead.
+
+`set_transform` with `fit="fill"`, for one clip or for every clip on a track. The sides that
+do not fit are cut off; `x` moves the picture to choose which part stays in view.
 
 ### Movement and fades
 
@@ -140,7 +162,9 @@ transition available.
 > Hold the frame at 0:15 for two seconds. Replace the second clip with `shot-02-v2.mp4`. Play
 > the drone shot at double speed.
 
-`freeze_frame`, `replace_media`, `set_speed`.
+`freeze_frame`, `replace_media`, `set_speed`. A held frame keeps the position, size and crop
+of its clip, and a replaced clip keeps its crop. `set_speed` also takes the length a clip
+should last ("make the drone shot fill three seconds") and works the speed out.
 
 ### Check the result without opening CapCut
 
@@ -163,6 +187,16 @@ to back. `auto_captions` writes subtitles timed to the speech; it needs the opti
 package (`uv sync --extra transcribe`). `duck_audio` lowers the music while the voice plays.
 Do the cutting first and the captions after, so the captions match the final timing.
 
+> Big word-by-word captions in the middle, in capitals, like on Reels.
+
+`auto_captions` with `max_words` (1 to 3), `uppercase`, a larger `size` and `y` near 0.
+
+> Remove the part where I talk about pricing.
+
+`get_transcript` returns what is said on a track with timeline times, following every clip's
+trimming, position and speed, so a sentence's start and end can go straight into `cut_range`.
+Run it again after cutting: the times move with the edit.
+
 ### Voice-over from text
 
 > Read the captions aloud with a male voice.
@@ -183,8 +217,8 @@ computer. For a natural voice, make the file with another service and ask Claude
 that is `add_audio`. CapCut's own text-to-speech voices cannot be used from outside CapCut.
 
 `analyze_media` reports where a file is silent, where its picture cuts, how loud it is, and a
-level graph over time. `transcribe_media` returns what is said with timestamps, which is how
-Claude can cut on a sentence: "remove the part where I talk about pricing".
+level graph over time. `transcribe_media` returns what is said in one file with the file's own
+timestamps; `get_transcript` does the same for a track of the project, in timeline time.
 
 ### Many edits at once
 
@@ -192,6 +226,11 @@ Claude can cut on a sentence: "remove the part where I talk about pricing".
 
 Claude sends these as one `batch`: one save and one undo step. If any edit in the batch
 cannot be done, none of them is applied and Claude is told which one failed.
+
+A step can use what an earlier step returned, so "add this clip, fill the frame with it and
+fade it in" is one batch too: the first step gets an `id` and the later ones refer to
+`$id.segments[0].id`. With `dry_run=true` a batch is run without saving: Claude sees what each
+step would do and what `check_project` would say, which is worth doing before a large cut.
 
 ### Check for mistakes
 
@@ -315,6 +354,9 @@ it downloaded every one in the test, Pro items included. See
 | "Media not found" in CapCut, or `missing_media` in the timeline | A file was moved, renamed or deleted | `relink_media` with the old and new folder |
 | CapCut asks to "Link media" for a file you already relinked | CapCut keeps its own media list and puts it back while it is running (seen on 9.8) | Link the file once in that dialog, or close CapCut completely and run `relink_media` again |
 | "That would overlap segment…" | Two segments would share time on one track | Use another track, another time, or `ripple=true` when inserting |
+| "…was changed on disk while this edit was being prepared" | The project was saved in CapCut while a long edit (captions from speech, a voice-over) was running | Nothing was written. Ask for the edit again |
+| A reply says the project "already was this way" | The edit changed nothing | Nothing was saved and no undo step was used |
+| Later captions or sounds did not move after a delete or trim | Only the main video track closes up by itself | Ask for `ripple=true`, or use `shift_segments` |
 | "No transition named…" | The name is not in your projects or the catalogue | Ask Claude to search for it (`list_library` with a search word), or use it once in CapCut |
 | A transition, filter or animation is missing in CapCut | CapCut no longer offers that catalogue item | Ask for a different one |
 | "Effects cannot be taken from the catalogue" | Catalogue effects are switched off because CapCut did not load them | Add the effect once in CapCut, then ask again |

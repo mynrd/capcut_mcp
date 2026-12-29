@@ -66,7 +66,7 @@ def cut_silence(project: Project, ref: str, *, noise_db: float = -35.0, min_sile
     out: dict = {"segment": seg["id"][:8], "silences_found": len(ranges), "seconds": removed,
                  "ranges": [{"start": a, "end": b} for a, b in ranges[:60]]}
     if not ranges:
-        out["note"] = ("No silence long enough to cut. Lower min_silence, or raise noise_db "
+        out["note"] = ("No silence long enough to cut. Lower min_silence, or raise silence_db "
                        "(for example -30) if the recording has background noise.")
         return out
     if dry_run:
@@ -74,11 +74,21 @@ def cut_silence(project: Project, ref: str, *, noise_db: float = -35.0, min_sile
         return out
     if ranges[0][0] <= clip_start + 0.001 and ranges[0][1] >= clip_end - 0.001:
         raise CapCutError("The whole clip is silent at this noise level; nothing would be left. "
-                          "Lower noise_db (for example -45) or delete the clip instead.")
+                          "Lower silence_db (for example -45) or delete the clip instead.")
     # Last range first, so cutting one does not move the ranges still to be cut.
+    before = project._end(seg)
     for a, b in reversed(ranges):
         project.cut_range(a, b, kind=kind, track=index, all_tracks=all_tracks, ripple=True)
-    out["pieces_left"] = len(project.track(kind, index)["segments"])
+    # What is left of this clip, not of the whole track: its pieces now sit between where it
+    # began and where it ends after the gaps closed.
+    target = project.track(kind, index)
+    first = project.us(clip_start)
+    finish = before - sum(project.us(b) - project.us(a) for a, b in ranges)
+    frame = round(1_000_000 / project.fps)
+    pieces = [s for s in sorted(target["segments"], key=project._start)
+              if project._start(s) >= first - frame and project._end(s) <= finish + frame]
+    out["pieces_left"] = len(pieces)
+    out["pieces"] = [s["id"][:8] for s in pieces[:60]]
     return out
 
 
@@ -90,6 +100,9 @@ def duck(project: Project, ref: str, *, under_type: str = "audio", under_track: 
         raise CapCutError("level is the share of the volume kept while ducked: 0.25 is a quarter.")
     if fade < 0:
         raise CapCutError("fade cannot be negative.")
+    # Two keyframes cannot share a frame, so "at once" is two frames: with less the way down
+    # and the way back up fell on the same frame and the dip was lost.
+    fade = max(fade, 2 / project.fps)
     other = project.track(under_type, under_track)
     start, end = project._start(seg) / 1e6, project._end(seg) / 1e6
 
@@ -173,20 +186,69 @@ def spoken_words(project: Project, kind: str, track: int, language: str | None,
             a = max(_to_timeline(project, seg, word["start"]), clip_start)
             b = min(_to_timeline(project, seg, word["end"]), clip_end)
             if b > a:
-                words.append({"word": word["word"], "start": a, "end": b})
+                words.append({"word": word["word"], "start": a, "end": b, "segment": seg["id"][:8]})
     words.sort(key=lambda w: w["start"])
     return words, language_found
+
+
+TRANSCRIPT_LINES = 400  # most lines one answer holds; a longer stretch is asked for in parts
+TRANSCRIPT_WORDS = 1500
+
+
+def transcript(project: Project, *, kind: str = "video", track: int = 0,
+               language: str | None = None, model: str = "base", start: float | None = None,
+               end: float | None = None, words: bool = False) -> dict:
+    """What is said on a track, in timeline time: the edit's own transcript.
+
+    A clip may be trimmed, moved and sped up, so a time in its file says little about where
+    the words end up. This follows every clip to the timeline, which is what a cut needs.
+    """
+    spoken, language_found = spoken_words(project, kind, track, language, model)
+    if start is not None:
+        spoken = [w for w in spoken if w["end"] > start]
+    if end is not None:
+        spoken = [w for w in spoken if w["start"] < end]
+    out: dict = {"project": project.name, "type": kind, "track": track, "language": language_found}
+    if not spoken:
+        out.update(lines=[], note=f"No speech was found on {kind} track {track}"
+                                  + (" in that stretch." if start is not None or end is not None else "."))
+        return out
+    # Sentence-sized lines: a line ends with its sentence, at a pause, or where the clip changes.
+    lines: list[dict] = []
+    run: list[dict] = []
+    for word in [*spoken, None]:
+        if run and (word is None or word["segment"] != run[0]["segment"]):
+            for line in analysis.group_words(run, max_chars=160, max_duration=20.0, max_gap=1.0):
+                lines.append({"start": round(line["start"], 3), "end": round(line["end"], 3),
+                              "segment": run[0]["segment"], "text": line["text"]})
+            run = []
+        if word is not None:
+            run.append(word)
+    out["lines"] = lines[:TRANSCRIPT_LINES]
+    if len(lines) > TRANSCRIPT_LINES:
+        out["note"] = (f"{len(lines)} lines; the first {TRANSCRIPT_LINES} are shown. Ask for the "
+                       f"rest with start={lines[TRANSCRIPT_LINES]['start']}.")
+    if words:
+        out["words"] = [{"word": w["word"], "start": round(w["start"], 3), "end": round(w["end"], 3)}
+                        for w in spoken[:TRANSCRIPT_WORDS]]
+        if len(spoken) > TRANSCRIPT_WORDS:
+            out["words_note"] = (f"{len(spoken)} words; the first {TRANSCRIPT_WORDS} are shown. "
+                                 "Narrow it with start and end.")
+    return out
 
 
 def auto_captions(project: Project, *, kind: str = "video", track: int = 0,
                   language: str | None = None, model: str = "base", max_chars: int = 32,
                   max_duration: float = 4.0, text_track: int | None = None, y: float = -0.75,
-                  **style) -> dict:
+                  max_words: int | None = None, uppercase: bool = False, **style) -> dict:
     """Write subtitles for what is said on a track, timed to the speech."""
     words, language_found = spoken_words(project, kind, track, language, model)
     if not words:
         raise CapCutError(f"No speech was found on {kind} track {track}.")
-    lines = analysis.group_words(words, max_chars=max_chars, max_duration=max_duration)
+    lines = analysis.group_words(words, max_chars=max_chars, max_duration=max_duration,
+                                 max_words=max_words)
+    if uppercase:
+        lines = [{**line, "text": line["text"].upper()} for line in lines]
     if text_track is None:
         text_track = len(project.tracks("text"))  # a track of their own, so nothing can collide
     frame = 1_000_000 / project.fps
@@ -194,8 +256,8 @@ def auto_captions(project: Project, *, kind: str = "video", track: int = 0,
     for line in lines:
         begin = max(project.us(line["start"]), cursor)
         finish = max(project.us(line["end"]), begin + round(frame))
-        seg = project.add_text(line["text"], start=begin / 1e6, duration=(finish - begin) / 1e6,
-                               track=text_track, y=y, kind="subtitle", **style)
+        seg = project.add_text(line["text"], span_us=(begin, finish), track=text_track, y=y,
+                               kind="subtitle", **style)
         cursor = project._end(seg)
         added.append(seg)
     return {"captions_added": len(added), "language": language_found, "text_track": text_track,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import re
 import time
@@ -13,7 +14,7 @@ import anyio
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import analysis, assist, draft, library, lint, schema, speech
 from . import captions as srt
@@ -35,10 +36,18 @@ How to work:
   Segments are addressed by the short id it shows. On a long project narrow it with type,
   track, start and end; give `segment` to see one segment in full.
 - Video track 0 is the main track. Higher video tracks are overlays drawn on top of it.
-- Segments on one track cannot overlap. Edits with ripple=true shift the later segments on the
-  same track; other tracks stay where they are, so check text and audio still line up.
+- Segments on one track cannot overlap. A ripple edit shifts the later segments on the same
+  track. Left to itself (ripple not given) an edit ripples on the main video track only, as in
+  CapCut: captions, music and overlays stay where they are. Other tracks never follow a ripple,
+  so after shortening the picture check that text and audio still line up; to take a stretch
+  out of every track at once use cut_range with all_tracks=true.
 - Send edits to one project one after another, not in parallel. For many edits at once (a
   transition on every cut, twenty trims) use batch: one save, one undo step, all or nothing.
+  A batch step can use the id of a segment an earlier step made, and dry_run=true shows what
+  a batch would do without saving it.
+- One call changes a whole track: update_text and set_transform take a track instead of a
+  segment (restyle or move every caption), shift_segments moves everything on a track earlier
+  or later, split_segment takes several times.
 - Positions (x, y) run from -1 to 1 with 0,0 at the centre of the frame; x=1 is the right edge
   and y=1 the top edge.
 
@@ -47,6 +56,9 @@ Seeing and hearing:
   render_preview show pictures. analyze_media reports silences, scene cuts, loudness and a
   level graph. transcribe_media turns speech into timed text when the optional speech
   package is installed.
+- get_transcript says what is spoken when on the timeline itself, following every clip's
+  trimming and speed: use it to cut by what is said ("remove the part about pricing") and to
+  place titles on the right words.
 - cut_silence removes the pauses from a talking clip, auto_captions writes subtitles from the
   speech, duck_audio lowers music while a voice plays.
 - add_voiceover speaks text, or reads a project's captions aloud in time with them, using the
@@ -78,8 +90,9 @@ stickers, music):
 - Video effects, stickers, music and stock clips cannot come from the catalogue. They can only
   be reused from a project where the user already placed them. If the user asks for an effect
   that is not listed, ask them to add it once in CapCut.
-- Masks, chroma key and voice effects are written the way other open tools write them but are
-  not yet confirmed in CapCut by this server. After using one, ask the user to check it.
+- Masks, chroma key, voice effects and highlighted words are written the way other open tools
+  write them but are not yet confirmed in CapCut by this server. After using one, ask the user
+  to check it.
 
 What the user must do in CapCut:
 - Exporting the final video. render_preview only makes a rough low-resolution preview.
@@ -89,6 +102,7 @@ mcp = MCPServer("capcut", instructions=INSTRUCTIONS)
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+EDIT_ONLINE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 # For tools that write a file where the caller says. They change no project, but they are not
 # read-only: some clients run read-only tools without asking the user, and a call the assistant
 # was talked into by something it read could then put a file anywhere.
@@ -103,19 +117,20 @@ SoundTrack = Literal["video", "audio"]
 BATCHABLE: set[str] = set()
 
 
-def edit_tool(fn=None, *, batchable: bool = True):
+def edit_tool(fn=None, *, batchable: bool = True, open_world: bool = False):
     """Register a tool that changes a project.
 
     The project is held for as long as the tool runs, so two edits of it never interleave: each
     reads the project, changes it and writes it back, and without this the second would write
-    over the first. Every such tool takes the project's name as `project`.
+    over the first. Every such tool takes the project's name as `project`. `open_world` marks
+    a tool that may reach the internet (the first use of a speech model downloads it).
     """
     def register(function):
         @functools.wraps(function)
         def held(*args, **kwargs):
             with editing(kwargs["project"]):
                 return function(*args, **kwargs)
-        mcp.tool(annotations=EDIT)(held)
+        mcp.tool(annotations=EDIT_ONLINE if open_world else EDIT)(held)
         if batchable:
             BATCHABLE.add(function.__name__)
         return held
@@ -123,6 +138,7 @@ def edit_tool(fn=None, *, batchable: bool = True):
 
 
 class Clip(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     path: str = Field(description="Full path to a video or image file.")
     source_start: float = Field(0.0, description="Where in the file the clip begins, in seconds.")
     source_end: float | None = Field(None, description="Where in the file the clip ends. Default: end of file.")
@@ -133,24 +149,31 @@ class Clip(BaseModel):
 
 
 class Caption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     text: str
     start: float = Field(description="Timeline time the caption appears, in seconds.")
     end: float = Field(description="Timeline time the caption disappears, in seconds.")
 
 
 class Keyframe(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     time: float = Field(description="Seconds from the start of the segment (not the timeline).")
     value: float
 
 
 class BatchEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     tool: str = Field(description="Name of an editing tool, for example add_transition.")
     args: dict[str, Any] = Field(
         default_factory=dict, description="That tool's parameters, without `project`.")
+    id: str | None = Field(
+        None, description="A name for this step. A later step can then use what this one "
+                          'returns, for example "$intro.segments[0].id" for the id of the '
+                          "segment a step named intro added.")
 
 
 def _saved(project: Project, *segments: dict, **extra) -> dict:
-    project.save()
+    written = project.save()
     out: dict = {"project": project.name, "duration": round(project.duration_us() / 1e6, 3)}
     described = []
     for seg in segments:
@@ -160,6 +183,11 @@ def _saved(project: Project, *segments: dict, **extra) -> dict:
     if described:
         out["segments"] = described
     out.update(extra)
+    if not written:
+        out["unchanged"] = "The project already was this way, so nothing was saved."
+    note = project.version_note()
+    if note:
+        out["capcut_version_note"] = note
     return out
 
 
@@ -174,9 +202,10 @@ def _overview(project: Project) -> dict:
     return {"duration": round(project.duration_us() / 1e6, 3), "segments_per_track": counts}
 
 
-def _highlighted(project: Project, seg: dict) -> int:
+def _highlighted(project: Project, seg: dict, phrases: list[str] | None) -> int:
+    """How many stretches of a text segment the given words or phrases light up."""
     found = project.find_material(seg["material_id"])
-    return len(schema.text_style_of(found[1]).get("other_styles", [])) if found else 0
+    return schema.highlight_count(schema.text_of(found[1]), phrases) if found else 0
 
 
 # ----------------------------------------------------------------------- projects
@@ -188,15 +217,23 @@ def list_projects() -> list[dict]:
 
 
 @mcp.tool(annotations=EDIT)
-def create_project(name: str, width: int = 1920, height: int = 1080, fps: float = 30.0) -> dict:
+def create_project(name: str, width: int | None = None, height: int | None = None,
+                   fps: float = 30.0) -> dict:
     """Create a new, empty CapCut project.
 
-    The canvas takes the size of the first clip added unless set_canvas is called, so width and
-    height only matter for projects that start with text or images. Common sizes: 1920x1080
-    (landscape), 1080x1920 (vertical, for Reels/TikTok/Shorts), 1080x1080 (square).
+    Give `width` and `height` to fix the frame size: 1080x1920 (vertical, for Reels, TikTok and
+    Shorts), 1920x1080 (landscape), 1080x1080 (square). Footage of another shape then sits
+    inside the frame with bars, until set_transform fit="fill" or set_background deals with
+    them. Leave both out and the project takes the size of the first clip added.
     """
-    project = Project.create(name, width, height, fps)
+    if (width is None) != (height is None):
+        raise CapCutError("Give both width and height, or neither to take the first clip's size.")
+    fixed = width is not None
+    project = Project.create(name, width or 1920, height or 1080, fps, keep_size=fixed)
+    canvas = project.content["canvas_config"]
     return {"project": project.name, "folder": str(project.folder),
+            "canvas": f"{canvas['width']}x{canvas['height']}" if fixed
+                      else "takes the size of the first clip added",
             "note": "It appears on CapCut's home screen on its own within a few seconds. If it "
                     "does not, restarting CapCut makes it look for new projects."}
 
@@ -327,16 +364,78 @@ def checkpoint(project: str, action: Literal["save", "restore", "list"] = "save"
     return {"project": target.name, **result, **_overview(target)}
 
 
-@mcp.tool(annotations=EDIT)
-async def batch(project: str, edits: list[BatchEdit], ctx: Context) -> dict:
+_REFERENCE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_-]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\])*)")
+_REFERENCE_STEP = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\[(\d+)\]")
+
+
+def _resolve(value, results: dict[str, Any], names: set[str], where: str):
+    """Replace "$step.path" strings in a batch step's arguments with what that step returned.
+
+    Only a string that is nothing but a reference to a step named in this batch is replaced;
+    any other text beginning with a dollar sign (a price in a title) is left as it is.
+    """
+    if isinstance(value, dict):
+        return {key: _resolve(item, results, names, where) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve(item, results, names, where) for item in value]
+    match = _REFERENCE.fullmatch(value) if isinstance(value, str) else None
+    if not match or match.group(1) not in names:
+        return value
+    name, path = match.groups()
+    if name not in results:
+        raise CapCutError(f"{where} uses '{value}', but the step named '{name}' comes later. A "
+                          "step can only use what an earlier step returned.")
+    found = results[name]
+    for key, index in _REFERENCE_STEP.findall(path):
+        try:
+            found = found[key] if key else found[int(index)]
+        except (KeyError, IndexError, TypeError):
+            raise CapCutError(
+                f"{where} uses '{value}', but step '{name}' returned nothing at that place. It "
+                f"returned: {_shape(results[name])}. A new segment's id is usually "
+                f"'${name}.segments[0].id'.") from None
+    if isinstance(found, (dict, list)):
+        raise CapCutError(f"{where} uses '{value}', which is not a single value. Point at one "
+                          f"field, for example '${name}.segments[0].id'.")
+    return found
+
+
+def _shape(result) -> str:
+    """The fields of a step's result, for an error about a reference that leads nowhere."""
+    if not isinstance(result, dict):
+        return "nothing that can be referred to"
+    parts = []
+    for key, value in result.items():
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            parts.append(f"{key}[0..{len(value) - 1}].{{{', '.join(list(value[0])[:6])}}}")
+        elif isinstance(value, list):
+            parts.append(f"{key}[0..{len(value) - 1}]" if value else f"{key} (empty)")
+        else:
+            parts.append(key)
+    return ", ".join(parts) or "nothing"
+
+
+@mcp.tool(annotations=EDIT_ONLINE)
+async def batch(project: str, edits: list[BatchEdit], ctx: Context, dry_run: bool = False) -> dict:
     """Make several edits to one project in one go: one save, one undo step, all or nothing.
 
     Each edit names an editing tool and gives its parameters without `project`, for example
     {"tool": "add_transition", "args": {"segment": "7E5CA538", "name": "叠化"}}. They run in
     order on the same copy of the project, so a later edit sees what an earlier one did. If any
     edit fails, nothing is saved and the error says which one. Use it for repeated edits such
-    as a transition on every cut, many trims or many titles. Segment ids that an earlier step
-    creates are not known in advance; put edits that need them in a second batch.
+    as a transition on every cut, many trims or many titles.
+
+    A step can use what an earlier step returned. Give the earlier step an `id` and refer to
+    its result as "$id.path": {"id": "intro", "tool": "add_clips", "args": {"clips": [...]}}
+    followed by {"tool": "fade_segment", "args": {"segment": "$intro.segments[0].id",
+    "fade_in": 0.5}}. This is how a clip is added and then framed, or split and one of its
+    pieces removed, in a single undo step. Each step's result is the one the tool returns when
+    called alone; `steps` in the answer shows them.
+
+    dry_run=true runs every edit and saves nothing: the answer shows what each step would do
+    and what check_project would say about the result. Use it before a large or destructive
+    batch. (Steps that make files, such as a freeze frame's still or a voice-over, still make
+    them; the project itself is untouched.)
     """
     if not edits:
         raise CapCutError("Give at least one edit.")
@@ -346,31 +445,52 @@ async def batch(project: str, edits: list[BatchEdit], ctx: Context) -> dict:
     if unknown:
         raise CapCutError(f"Not usable in a batch: {', '.join(unknown)}. A batch can hold: "
                           + ", ".join(sorted(BATCHABLE)) + ".")
+    named = [edit.id for edit in edits if edit.id]
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name) for name in named):
+        raise CapCutError("A step's id is a plain word: letters, digits, _ and -, starting with a letter.")
+    if len(set(named)) != len(named):
+        raise CapCutError("Two steps have the same id. Give each step its own.")
+
     session = await anyio.to_thread.run_sync(Session, project)
-    token = session.activate()
-    steps = []
     try:
-        for number, edit in enumerate(edits, 1):
-            try:
-                # The tool manager validates the arguments exactly as for a direct call.
-                result = await mcp._tool_manager.call_tool(
-                    edit.tool, {**edit.args, "project": project}, ctx, convert_result=False)
-            except ToolError as error:
-                reason = str(error).removeprefix(f"Error executing tool {edit.tool}: ")
-                raise CapCutError(
-                    f"Edit {number} of {len(edits)} ({edit.tool}) failed, so nothing was saved: {reason}"
-                ) from None
-            brief = {k: v for k, v in result.items() if k not in ("project", "duration")} \
-                if isinstance(result, dict) else {}
-            steps.append({"tool": edit.tool, **brief})
-    except BaseException:
-        Session.deactivate(token)
+        token = session.activate()
+        steps = []
+        results: dict[str, Any] = {}
+        try:
+            for number, edit in enumerate(edits, 1):
+                where = f"Edit {number} of {len(edits)} ({edit.tool})"
+                try:
+                    arguments = _resolve(edit.args, results, set(named), where)
+                    # The tool manager validates the arguments exactly as for a direct call.
+                    result = await mcp._tool_manager.call_tool(
+                        edit.tool, {**arguments, "project": project}, ctx, convert_result=False)
+                except ToolError as error:
+                    reason = str(error).removeprefix(f"Error executing tool {edit.tool}: ")
+                    raise CapCutError(f"{where} failed, so nothing was saved: {reason}") from None
+                if edit.id:
+                    results[edit.id] = result
+                brief = {k: v for k, v in result.items()
+                         if k not in ("project", "duration", "capcut_version_note")} \
+                    if isinstance(result, dict) else {}
+                steps.append({"tool": edit.tool, **({"id": edit.id} if edit.id else {}), **brief})
+        finally:
+            Session.deactivate(token)
+        out: dict = {"project": session.project.name, "edits": len(steps)}
+        if dry_run:
+            session.project._normalise()
+            out.update(saved=False, dry_run="Nothing was saved. Run the batch again without "
+                                            "dry_run to make these edits.",
+                       check=lint.check(session.project))
+        else:
+            out["saved"] = await anyio.to_thread.run_sync(session.commit)
+    finally:
+        # Whatever ended the batch (an error, a cancelled request), the project is let go.
         session.abort()
-        raise
-    Session.deactivate(token)
-    saved = await anyio.to_thread.run_sync(session.commit)
-    return {"project": session.project.name, "edits": len(steps), "saved": saved,
-            "duration": round(session.project.duration_us() / 1e6, 3), "steps": steps}
+    out.update(duration=round(session.project.duration_us() / 1e6, 3), steps=steps)
+    note = session.project.version_note()
+    if note:
+        out["capcut_version_note"] = note
+    return out
 
 
 # ------------------------------------------------------------------ looking at media
@@ -402,7 +522,15 @@ def _frames_dir() -> Path:
 
 def _frame_file(path: str, seconds: float, width: int) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(path).stem)[:40]
-    out = _frames_dir() / f"{safe}-{int(seconds * 1000):08d}-{width}.jpg"
+    # The whole path and the file as it is now go into the name: two files called clip.mp4, or
+    # one that was replaced, would otherwise show each other's pictures.
+    try:
+        found = Path(path).stat()
+        identity = f"{Path(path).resolve()}|{found.st_mtime_ns}|{found.st_size}"
+    except OSError:
+        identity = str(path)
+    tag = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:8]
+    out = _frames_dir() / f"{safe}-{tag}-{int(seconds * 1000):08d}-{width}.jpg"
     extract_frame(path, seconds, out, width)
     return out
 
@@ -595,6 +723,26 @@ def transcribe_media(path: str, language: str | None = None, model: str = "base"
     return out
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+def get_transcript(project: str, type: SoundTrack = "video", track: int = 0,
+                   language: str | None = None, model: str = "base", start: float | None = None,
+                   end: float | None = None, words: bool = False) -> dict:
+    """Say what is spoken on a project's track and when, in timeline seconds.
+
+    Unlike transcribe_media, which reads one file in the file's own time, this follows every
+    clip on the track through its trimming, position and speed, so the times can be used
+    directly: cut_range from a line's start to its end (with all_tracks=true) removes that
+    sentence, split_segment cuts on it, add_text puts a title on it. Each line also names the
+    clip it is spoken in. `start`/`end` narrow it to a stretch of the timeline; words=true adds
+    every single word with its timing, for cutting on exact words. `type` and `track` say where
+    the speech is (default: the main video track). `language` and `model` work as in
+    transcribe_media, and it needs the same optional speech package. Run it again after cuts:
+    the times change with the edit.
+    """
+    return assist.transcript(Project.open(project), kind=type, track=track, language=language,
+                             model=model, start=start, end=end, words=words)
+
+
 @mcp.tool(annotations=READ_ONLY)
 def list_fonts(search: str = "") -> list[str]:
     """List font files on this computer that can be given as font_path, optionally filtered by name."""
@@ -738,7 +886,7 @@ def add_text(project: str, text: str, start: float, duration: float, track: int 
                  highlight_color=highlight_color,
                  font_ref=library.font_reference(font) if font else None))
     if highlight:
-        return _saved(target, seg, highlighted=_highlighted(target, seg))
+        return _saved(target, seg, highlighted=_highlighted(target, seg, highlight))
     return _saved(target, seg)
 
 
@@ -756,8 +904,9 @@ def add_captions(project: str, captions: list[Caption] | None = None, srt_path: 
     file). `offset` shifts every caption by that many seconds, for a subtitle file timed
     against footage that starts later on the timeline. They are placed low in the frame with a
     black outline by default. `highlight` lists words or phrases to show in `highlight_color`
-    (default yellow) wherever they occur. Captions must not overlap each other in time. To
-    write captions from what is said in the footage, use auto_captions.
+    (default yellow) wherever they occur. Captions must not overlap each other in time; one
+    that begins a moment before the previous one ends, as in many subtitle files, starts where
+    that one ends. To write captions from what is said in the footage, use auto_captions.
     """
     if bool(captions) == bool(srt_path):
         raise CapCutError("Give either captions or srt_path, not both and not neither.")
@@ -768,27 +917,21 @@ def add_captions(project: str, captions: list[Caption] | None = None, srt_path: 
                    background_opacity=background_opacity, font_path=font_path,
                    highlight=highlight, highlight_color=highlight_color,
                    font_ref=library.font_reference(font) if font else None)
-    added = []
-    for begin, end, text in sorted(cues):
-        if end <= begin:
-            raise CapCutError(f"Caption '{text[:30]}' ends before it starts.")
-        if begin + offset < 0:
-            raise CapCutError(f"With offset {offset}, caption '{text[:30]}' would start before 0.")
-        added.append(target.add_text(text, start=begin + offset, duration=end - begin,
-                                     track=track, y=y, kind="subtitle", **style))
+    added = target.add_captions(cues, track=track, offset=offset, y=y, **style)
     target.save()
     out = {"project": target.name, "captions_added": len(added),
            "first_id": added[0]["id"][:8], "last_id": added[-1]["id"][:8],
            "duration": round(target.duration_us() / 1e6, 3)}
     if highlight:
-        out["captions_with_highlights"] = sum(1 for seg in added if _highlighted(target, seg))
+        out["captions_with_highlights"] = sum(1 for seg in added if _highlighted(target, seg, highlight))
     return out
 
 
-@edit_tool
+@edit_tool(open_world=True)
 def auto_captions(project: str, type: SoundTrack = "video", track: int = 0,
                   language: str | None = None, model: str = "base", max_chars: int = 32,
-                  max_duration: float = 4.0, text_track: int | None = None, y: float = -0.75,
+                  max_duration: float = 4.0, max_words: int | None = None,
+                  uppercase: bool = False, text_track: int | None = None, y: float = -0.75,
                   size: float = 8.0, color: str = "#FFFFFF", bold: bool | None = None,
                   stroke_color: str | None = "#000000", stroke_width: float | None = 0.08,
                   font: str | None = None, font_path: str | None = None) -> dict:
@@ -797,15 +940,19 @@ def auto_captions(project: str, type: SoundTrack = "video", track: int = 0,
     Listens to every clip on the given video or audio track (default: the main video track),
     follows each clip's trimming and speed, and adds short caption lines where the words are
     spoken. `max_chars` and `max_duration` limit how much goes into one line; short lines of
-    about 20 characters suit vertical video. The captions go on a new text track unless
-    `text_track` is given. `language` and `model` work as in transcribe_media. Needs the
+    about 20 characters suit vertical video. `max_words` limits the words in a line as well:
+    1 to 3 gives the fast word-by-word captions common on Reels, TikTok and Shorts, usually
+    with a larger `size`, uppercase=true and y near 0. The captions go on a new text track
+    unless `text_track` is given. Restyle or move them all later with update_text and
+    set_transform given that track. `language` and `model` work as in transcribe_media. Needs the
     optional speech package; if it is missing the error says how to install it. Run it after
     cutting, so the captions match the final timing.
     """
     target = Project.open(project)
     result = assist.auto_captions(
         target, kind=type, track=track, language=language, model=model, max_chars=max_chars,
-        max_duration=max_duration, text_track=text_track, y=y,
+        max_duration=max_duration, max_words=max_words, uppercase=uppercase,
+        text_track=text_track, y=y,
         **_style(size=size, color=color, bold=bold, stroke_color=stroke_color,
                  stroke_width=stroke_width, font_path=font_path,
                  font_ref=library.font_reference(font) if font else None))
@@ -813,7 +960,8 @@ def auto_captions(project: str, type: SoundTrack = "video", track: int = 0,
 
 
 @edit_tool
-def update_text(project: str, segment: str, text: str | None = None, size: float | None = None,
+def update_text(project: str, segment: str | None = None, text: str | None = None,
+                size: float | None = None,
                 color: str | None = None, bold: bool | None = None, italic: bool | None = None,
                 underline: bool | None = None, align: Align | None = None,
                 stroke_color: str | None = None, stroke_width: float | None = None,
@@ -822,10 +970,13 @@ def update_text(project: str, segment: str, text: str | None = None, size: float
                 font_path: str | None = None,
                 letter_spacing: float | None = None, line_spacing: float | None = None,
                 wrap_width: float | None = None, highlight: list[str] | None = None,
-                highlight_color: str | None = None) -> dict:
+                highlight_color: str | None = None, track: int | None = None) -> dict:
     """Change the wording or style of an existing text segment. Only what is given changes.
 
-    stroke_width=0 removes the outline; background_opacity=0 removes the background.
+    Give `segment` for one text, or `track` instead to give every text on that text track the
+    same change of look in one call: the way to restyle all the captions (new wording is for
+    one segment only). stroke_width=0 removes the outline; background_opacity=0 removes the
+    background.
     `highlight` lists words or phrases to show in `highlight_color`; an empty list removes the
     highlighting. New wording puts the whole text back in one style, so pass `highlight` again
     with it. Use set_transform to move or resize text, and trim_segment or move_segment for
@@ -841,9 +992,19 @@ def update_text(project: str, segment: str, text: str | None = None, size: float
                    font_ref=library.font_reference(font) if font else None)
     if not style:
         raise CapCutError("Nothing to change was given.")
+    if (segment is None) == (track is None):
+        raise CapCutError("Give `segment` for one text, or `track` for every text on a text "
+                          "track; not both and not neither.")
+    if track is not None:
+        changed = target.update_texts(track, **style)
+        out = _saved(target, texts_changed=len(changed), track=track,
+                     first_id=changed[0]["id"][:8], last_id=changed[-1]["id"][:8])
+        if highlight:
+            out["texts_with_highlights"] = sum(1 for seg in changed if _highlighted(target, seg, highlight))
+        return out
     seg = target.update_text(segment, **style)
     if highlight:
-        return _saved(target, seg, highlighted=_highlighted(target, seg))
+        return _saved(target, seg, highlighted=_highlighted(target, seg, highlight))
     return _saved(target, seg)
 
 
@@ -864,13 +1025,16 @@ def export_captions(project: str, srt_path: str, track: int | None = None,
 @edit_tool
 def trim_segment(project: str, segment: str, source_start: float | None = None,
                  source_end: float | None = None, duration: float | None = None,
-                 ripple: bool = True) -> dict:
+                 ripple: bool | None = None) -> dict:
     """Change which part of a clip plays, or how long text or an image stays on screen.
 
     For video and audio, `source_start` and `source_end` are positions in the media file: raise
     source_start to cut the beginning off, lower source_end to cut the end off. `duration` sets
     the length on the timeline instead and is the only option for text and images. The segment
-    keeps its timeline start. With ripple, later segments on the track move to stay adjacent.
+    keeps its timeline start. With ripple, later segments on the track move by as much as the
+    length changed. Left out, ripple is on for the main video track and off for every other
+    track, so a caption or a sound made longer or shorter does not push the ones after it out
+    of time; without ripple the new length must fit before the next segment.
     """
     target = Project.open(project)
     seg = target.trim(segment, source_start=source_start, source_end=source_end,
@@ -879,11 +1043,15 @@ def trim_segment(project: str, segment: str, source_start: float | None = None,
 
 
 @edit_tool
-def split_segment(project: str, segment: str, at: float) -> dict:
-    """Cut one segment into two at a timeline time, so each part can be edited or removed alone."""
+def split_segment(project: str, segment: str, at: float | list[float]) -> dict:
+    """Cut one segment at a timeline time, so each part can be edited or removed alone.
+
+    `at` can be a list of times to cut it into several pieces in one call, for example on the
+    beats of the music. The result lists every piece with its new id, in order.
+    """
     target = Project.open(project)
-    left, right = target.split(segment, at)
-    return _saved(target, left, right)
+    pieces = target.split_many(segment, at if isinstance(at, list) else [at])
+    return _saved(target, *pieces)
 
 
 @edit_tool
@@ -894,10 +1062,21 @@ def cut_range(project: str, start: float, end: float, type: TrackKind = "video",
     Segments reaching into the range are split at its edges and the part inside is removed. By
     default this affects one track; all_tracks=true cuts the same range out of every track so
     picture, sound and text stay in step. With ripple, what follows moves earlier to close the gap.
+    `deleted` lists what was removed; `segments` are the segments now on either side of the
+    cut on that track, for a transition or a fade across it.
     """
     target = Project.open(project)
     removed = target.cut_range(start, end, kind=type, track=track, all_tracks=all_tracks, ripple=ripple)
-    return _saved(target, deleted=removed)
+    # The segments now on either side of the cut on that track, with their ids: a clip that
+    # reached into the range was split, and its remaining part has a new id.
+    cut_track = target.track(type, track)
+    frame = round(1_000_000 / target.fps)
+    edges = [target._snap(cut_track, target.us(start))]
+    if not ripple:
+        edges.append(target._snap(cut_track, target.us(end)))
+    beside = [seg for seg in sorted(cut_track["segments"], key=target._start)
+              if abs(target._end(seg) - edges[0]) <= frame or abs(target._start(seg) - edges[-1]) <= frame]
+    return _saved(target, *beside, deleted=removed)
 
 
 @edit_tool
@@ -932,8 +1111,29 @@ def move_segment(project: str, segment: str, start: float | None = None,
 
 
 @edit_tool
-def delete_segments(project: str, segments: list[str], ripple: bool = True) -> dict:
-    """Remove segments from the timeline. With ripple, later segments on the same track close the gap."""
+def shift_segments(project: str, by: float, type: TrackKind = "video", track: int = 0,
+                   start: float | None = None, all_tracks: bool = False) -> dict:
+    """Move every segment on a track earlier or later by the same amount, keeping their spacing.
+
+    `by` is in seconds: positive is later, negative is earlier. Use it to bring all captions
+    0.3 seconds forward, or to slide the music. With `start`, only the segments that begin at
+    or after that timeline time move, which opens a gap there (positive `by`) or closes one
+    (negative). all_tracks=true moves every track the same way: with `start` it makes room in
+    the middle of the whole edit, the opposite of cut_range with all_tracks. Nothing may end
+    up before 0 or on top of a segment that stays; the error says how much room there is.
+    """
+    target = Project.open(project)
+    return _saved(target, **target.shift(by, kind=type, track=track, start=start, all_tracks=all_tracks))
+
+
+@edit_tool
+def delete_segments(project: str, segments: list[str], ripple: bool | None = None) -> dict:
+    """Remove segments from the timeline.
+
+    With ripple, later segments on the same track close the gap. Left out, ripple is on for the
+    main video track and off for every other track: deleting a caption, a sound or an overlay
+    leaves the others where they are.
+    """
     target = Project.open(project)
     removed = target.delete(segments, ripple=ripple)
     return _saved(target, deleted=removed)
@@ -977,13 +1177,17 @@ def freeze_frame(project: str, segment: str, at: float, duration: float = 3.0) -
 
 
 @edit_tool
-def set_speed(project: str, segment: str, speed: float, ripple: bool = True) -> dict:
+def set_speed(project: str, segment: str, speed: float | None = None,
+              duration: float | None = None, ripple: bool | None = None) -> dict:
     """Speed a video or audio clip up or slow it down. 2 plays twice as fast, 0.5 at half speed.
 
-    The clip's length on the timeline changes; with ripple the later segments on its track follow.
+    Give `speed`, or `duration` instead: the length in seconds the clip should last, and the
+    speed is worked out from it ("make this clip fill 3 seconds"). The clip's length on the
+    timeline changes; with ripple the later segments on its track follow. Left out, ripple is
+    on for the main video track and off for every other track.
     """
     target = Project.open(project)
-    return _saved(target, target.set_speed(segment, speed, ripple=ripple))
+    return _saved(target, target.set_speed(segment, speed, ripple=ripple, duration=duration))
 
 
 @edit_tool
@@ -1040,18 +1244,36 @@ def set_audio_effect(project: str, segment: str, name: str,
 
 
 @edit_tool
-def set_transform(project: str, segment: str, x: float | None = None, y: float | None = None,
-                  scale: float | None = None, rotation: float | None = None,
-                  opacity: float | None = None, flip_horizontal: bool | None = None,
-                  flip_vertical: bool | None = None) -> dict:
+def set_transform(project: str, segment: str | None = None, x: float | None = None,
+                  y: float | None = None, scale: float | None = None,
+                  rotation: float | None = None, opacity: float | None = None,
+                  flip_horizontal: bool | None = None, flip_vertical: bool | None = None,
+                  fit: Literal["fit", "fill"] | None = None,
+                  type: Literal["video", "text", "sticker"] | None = None,
+                  track: int | None = None) -> dict:
     """Move, resize, rotate, fade or mirror a video, image or text segment.
 
     scale 1 is the fitted size, 0.5 half of it. rotation is in degrees, clockwise. opacity runs
-    0 to 1.
+    0 to 1. For a video or image clip, fit="fill" works the scale out so the picture covers the
+    whole frame with the overhang cut off (landscape footage in a vertical project, without
+    bars), and fit="fit" goes back to the whole picture; both centre the clip unless x or y is
+    given. Give `type` and `track` instead of `segment` to apply the same change to every
+    segment on a track: all captions lower in the frame, every clip filling the frame.
     """
+    changes = dict(x=x, y=y, scale=scale, rotation=rotation, opacity=opacity,
+                   flip_horizontal=flip_horizontal, flip_vertical=flip_vertical)
+    if fit is None and all(value is None for value in changes.values()):
+        raise CapCutError("Nothing to change was given.")
+    if fit is not None and scale is not None:
+        raise CapCutError("fit works the scale out itself; give one or the other.")
+    if (segment is None) == (track is None):
+        raise CapCutError("Give `segment` for one segment, or `type` and `track` for every "
+                          "segment on a track; not both and not neither.")
     target = Project.open(project)
-    seg = target.set_transform(segment, x=x, y=y, scale=scale, rotation=rotation, opacity=opacity,
-                               flip_horizontal=flip_horizontal, flip_vertical=flip_vertical)
+    if track is not None:
+        changed = target.set_track_transform(type or "video", track, fit=fit, **changes)
+        return _saved(target, segments_changed=len(changed), type=type or "video", track=track)
+    seg = target.set_transform(segment, fit=fit, **changes)
     return _saved(target, seg)
 
 
@@ -1200,7 +1422,13 @@ def add_transition(project: str, segment: str, name: str, duration: float | None
     transition on every cut, send them together with batch.
     """
     target = Project.open(project)
-    return _saved(target, library.add_transition(target, segment, name, duration, from_project))
+    seg = library.add_transition(target, segment, name, duration, from_project)
+    applied = target._helper(seg, "transitions") or {}
+    out = _saved(target, seg, transition_duration=round(applied.get("duration", 0) / 1e6, 3))
+    if duration is not None and abs(out["transition_duration"] - duration) > 0.05:
+        out["note"] = (f"The transition was shortened to {out['transition_duration']}s: it cannot "
+                       "be longer than either of its two clips.")
+    return out
 
 
 @edit_tool

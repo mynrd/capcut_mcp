@@ -17,6 +17,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 from .env import CapCutError, data_dir
@@ -309,7 +310,11 @@ def transcribe(path, *, language: str | None = None, model: str = "base",
         }
         _write_cache(cache_file, full)
 
-    words = [w for w in full["words"] if start <= (w["start"] + w["end"]) / 2 <= end]
+    # A word belongs to the stretch its middle falls in, the end not included: a word that
+    # straddles a cut is then heard in one of the two clips, not in both.
+    last = end >= info.duration_us / 1e6 - 0.001
+    words = [w for w in full["words"]
+             if start <= (w["start"] + w["end"]) / 2 < end or (last and w["end"] >= end > w["start"])]
     segments = [s for s in full["segments"] if s["end"] > start and s["start"] < end]
     return {
         "file": str(info.path),
@@ -404,7 +409,7 @@ def _read_cache(cache_file: Path) -> dict | None:
 
 def _write_cache(cache_file: Path, data: dict) -> None:
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cache_file.with_suffix(f".{os.getpid()}.tmp")
+    temporary = cache_file.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(temporary, cache_file)
 
@@ -436,14 +441,22 @@ _CLOSING = "\"'”’»)]}）】」』"
 
 
 def group_words(words: list[dict], *, max_chars: int = 32, max_duration: float = 4.0,
-                max_gap: float = 0.6) -> list[dict]:
+                max_gap: float = 0.6, max_words: int | None = None) -> list[dict]:
     """Turn word timestamps into caption lines [{"start", "end", "text"}].
 
     A new line starts when the pause before a word is longer than `max_gap`, when the word
-    would make the line longer than `max_chars` characters or `max_duration` seconds, and after
-    a sentence ends once the line is at least half of `max_chars`. CJK text is joined without
-    spaces. A word longer than `max_chars` gets a line of its own.
+    would make the line longer than `max_chars` characters or `max_duration` seconds or hold
+    more than `max_words` words, and after a sentence ends once the line is at least half of
+    `max_chars`. CJK text is joined without spaces. A word longer than `max_chars` gets a line
+    of its own.
     """
+    if max_words is not None:
+        try:
+            max_words = int(max_words)
+        except (TypeError, ValueError):
+            raise CapCutError(f"max_words must be a whole number, not {max_words!r}.") from None
+        if max_words < 1:
+            raise CapCutError(f"max_words must be at least 1, not {max_words}.")
     try:
         max_chars = int(max_chars)
     except (TypeError, ValueError):
@@ -478,13 +491,15 @@ def group_words(words: list[dict], *, max_chars: int = 32, max_duration: float =
         if line is not None:
             joined = _join(line["text"], text)
             if (a - line["end"] > max_gap or len(joined) > max_chars
-                    or b - line["start"] > max_duration):
+                    or b - line["start"] > max_duration
+                    or (max_words is not None and line["words"] >= max_words)):
                 lines.append(line)
                 line = None
         if line is None:
-            line = {"start": a, "end": b, "text": text}
+            line = {"start": a, "end": b, "text": text, "words": 1}
         else:
             line["text"], line["end"] = joined, max(line["end"], b)
+            line["words"] += 1
         if len(text) > max_chars or (_ends_sentence(text) and len(line["text"]) >= max_chars / 2):
             lines.append(line)
             line = None

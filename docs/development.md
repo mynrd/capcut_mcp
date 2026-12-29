@@ -42,16 +42,20 @@ tests/
    timeline copies.
 3. It calls a method on `Project` that changes the in-memory `content` dictionary. Methods raise
    `CapCutError` with a message written for the assistant to act on.
-4. `_saved()` calls `Project.save()`, which refuses if the project is open in CapCut or was
-   saved by a CapCut version that is not supported (`compat.py`), stores the current file in
-   the backups folder, sorts segments, recomputes the duration, writes every timeline copy
-   through a temporary file, and updates `draft_meta_info.json`.
+4. `_saved()` calls `Project.save()`, which refuses if the project is open in CapCut, was
+   saved by a CapCut version that is not supported (`compat.py`), or was written by someone
+   else since it was read (`_require_unchanged_on_disk`). If the edit changed nothing it stops
+   there. Otherwise it stores the current file in the backups folder, sorts segments,
+   recomputes the duration, writes every timeline copy through a temporary file, and updates
+   `draft_meta_info.json`.
 5. The tool returns the new duration and a description of the segments it touched.
 
 A `batch` runs the same tools inside a `draft.Session`. While a session is active (a context
 variable, which the SDK carries into the worker thread each tool runs in), `Project.open`
 returns the session's in-memory project and `Project.save` only marks it changed. The session
-writes once at the end, or not at all if a step failed.
+writes once at the end, or not at all if a step failed or the batch is a dry run. A step's
+arguments may hold `"$id.path"` strings; `_resolve` in `server.py` replaces those that name a
+step of the batch with what that step returned.
 
 Stored versions live in `backups/<project name>/`: undo steps at the top, `redo/` and
 `checkpoints/` below. Each file name carries the first eight characters of the timeline's id,
@@ -60,7 +64,9 @@ reused after a project is deleted.
 
 Internally all times are integer microseconds. `Project.us()` converts seconds and snaps to the
 frame grid; `Project._speed_length()` gives the timeline length of a sped-up clip the way CapCut
-rounds it.
+rounds it. Clips are chained in whole microseconds, not whole frames, so a segment's edge can
+sit a few microseconds off the grid: a time that comes from the caller goes through
+`Project._snap()`, which moves it onto an edge it is within a quarter of a frame of.
 
 ## Design decisions
 
@@ -78,7 +84,14 @@ rounds it.
   lazy and wrapped, and the server works without it. It is pinned to `0.0.4` because the project
   announced breaking changes for `0.1.0`.
 - **Refuse rather than race.** CapCut overwrites the project file when it saves, so the server
-  will not write to a project that is open.
+  will not write to a project that is open. For the same reason `Project.open` remembers when
+  each timeline file was last written, and a save is refused when that has changed.
+- **Ripple like CapCut.** With `ripple` left out, `Project._ripples()` says yes for the main
+  video track and no for every other track. A new tool that changes a segment's length or
+  removes one takes `ripple: bool | None = None` and asks it.
+- **Place by both ends.** Something that must touch its neighbour (a caption, a chained clip)
+  is placed by its start and its end, each snapped on its own. A start and a length snapped
+  separately can add up to one frame more.
 - **No deletion.** There is no tool to delete a project, and nothing is removed from a project
   folder. Backups make every change reversible.
 - **Errors are instructions.** `CapCutError` subclasses the SDK's `ToolError`. In MCP Python SDK
@@ -100,8 +113,9 @@ rounds it.
   `voiceovers/<words>-<hash>.wav`, the hash covering engine, voice, rate and text, so the same
   request reuses the file. Projects play these files, so nothing ever clears that folder.
 - **Keep what a cut does to a segment consistent.** A trim, split or speed change calls
-  `_rebase_keyframes` (which adds a keyframe at the cut where a value is still changing) and
-  `_refit_animations`. A new operation that changes a segment's length must call both.
+  `_rebase_keyframes` (which adds a keyframe at the cut where a value is still changing),
+  `_refit_animations` and `_fit_fade`. A new operation that changes a segment's length must
+  call all three.
 - **Refuse versions that are known to break.** `compat.py` holds the confirmed versions and the
   newest major version other tools report as working. Update it when a version is checked.
 
@@ -163,6 +177,9 @@ uv sync
 - `test_speech.py` covers voice-overs. `speech._run`, the one place that starts PowerShell, is
   replaced by a stand-in that writes silent WAV files whose length follows the text and rate.
   One test uses the real Windows voice and is skipped on a machine without voices.
+- `test_edit_details.py` covers the rules that are easy to break: which tracks ripple, times
+  on a segment's edge, captions that touch, whole-track changes, batch steps that use each
+  other's results, dry runs, and the saves that must not lose work.
 - `check_integrity()` in `test_project.py` asserts what CapCut needs of any file: every
   reference resolves, segments on a track do not overlap, the duration matches.
 
@@ -203,8 +220,8 @@ of sped-up clips, and the full text structure. Record results in
 5. If the tool writes a structure CapCut has not been seen to accept, add it to the Assumed
    table in `capcut-format.md` and to `new_features_tour.py`, and name it in the "not yet
    confirmed" line of the server's instructions so the assistant asks the user to check it.
-6. If the tool changes a segment's length, call `_rebase_keyframes` and `_refit_animations`.
-   If it starts a program, use `media.run_tool`.
+6. If the tool changes a segment's length, call `_rebase_keyframes`, `_refit_animations` and
+   `_fit_fade`. If it starts a program, use `media.run_tool`.
 7. Add a line to `CHANGELOG.md`, and to the usage guide if it changes how people ask for things.
 
 ## Refreshing the templates
@@ -240,3 +257,14 @@ uv run --no-sync python tools/extract_templates.py src/capcut_mcp/templates.json
 - Colour adjustment, mask keyframes and speed curves are untouched.
 - `render_preview` reports no progress while it runs.
 - Tools return plain JSON text; none declares an output schema.
+- A save writes several files one after another. Each is swapped in whole, but a failure
+  between two of them (a file held open by another program) leaves the timeline copies
+  disagreeing until the next save; there is no roll-back.
+- `undo` restores the timeline but not the media list in `draft_meta_info.json`, so an undone
+  `relink_media` leaves the list pointing at the new place.
+- A frame size given to `create_project` or `set_canvas` before the first clip is replaced by
+  that clip's size when its shape is not one of CapCut's named ratios (16:9, 9:16, 1:1 and so
+  on): only a named ratio is known to be stored as something other than `"original"`.
+- `render_preview` does not play volume keyframes, so ducking cannot be heard in a preview.
+- `fit="fill"` works the size out for a clip turned by a quarter turn as CapCut is assumed to
+  show it (turned after fitting); only the unturned case was checked.

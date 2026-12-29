@@ -314,6 +314,22 @@ def _fill_hex(style: dict) -> str:
     return _hex(style.get("fill", {}).get("content", {}).get("solid", {}).get("color", [1.0, 1.0, 1.0]))
 
 
+def _base_style(material: dict, styles: list[dict]) -> dict:
+    """The style that is the text's own look, as opposed to its highlighted words.
+
+    Usually the one covering the most characters. When most of a text is highlighted that is
+    the highlight, so a style in the text's own colour (kept in `text_color`) is preferred.
+    """
+    own = str(material.get("text_color") or "").upper()
+    matching = [s for s in styles if own and _fill_hex(s) == own]
+    return max(matching or styles, key=_span)
+
+
+def highlight_count(text: str, phrases: list[str] | None) -> int:
+    """How many stretches of `text` the given words or phrases light up."""
+    return len(_highlight_runs(text, phrases)) if phrases else 0
+
+
 def _highlight_runs(text: str, phrases: list[str]) -> list[tuple[int, int]]:
     """Where the given words or phrases occur in `text`, as merged (start, end) character spans.
 
@@ -345,7 +361,7 @@ def text_style_of(material: dict) -> dict:
     except ValueError:
         content = {}
     styles = [s for s in content.get("styles") or [] if isinstance(s, dict)] or [{}]
-    base = max(styles, key=_span)
+    base = _base_style(material, styles)
     out: dict = {"size": base.get("size", material.get("font_size")), "color": _fill_hex(base)}
     out.update({key: True for key in ("bold", "italic", "underline") if base.get(key)})
     align = {number: name for name, number in _ALIGNMENTS.items()}.get(material.get("alignment"))
@@ -411,7 +427,15 @@ def apply_text_style(material: dict, *, text: str | None = None, size: float | N
     if highlight_color is not None and highlight is None:
         raise CapCutError("highlight_color needs `highlight`: the words or phrases to colour.")
     rebuild = text != old_text or highlight is not None or len(styles) == 1
-    targets = [max(styles, key=_span)] if rebuild else styles
+    targets = [_base_style(material, styles)] if rebuild else styles
+    own = str(material.get("text_color") or "")
+    if highlight == [] and color is None and len(styles) == 1 and own and _fill_hex(styles[0]) != own.upper():
+        # Every word was highlighted, so the one style left carries the highlight's colour.
+        # Taking the highlight away puts the text's own colour back.
+        try:
+            styles[0]["fill"] = _solid(parse_color(own)[1])
+        except CapCutError:
+            pass
 
     if size is not None:
         if size <= 0:

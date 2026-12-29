@@ -78,7 +78,7 @@ def test_an_edit_session_end_to_end(drafts, media, tmp_path):
 
     timeline, frames, rejected, undone, after_undo = run(scenario)
 
-    assert timeline["duration"] == 5 and timeline["canvas"] == "320x568"
+    assert timeline["duration"] == 5 and timeline["canvas"] == "1080x1920"  # the size asked for stays
     by_type = {(t["type"], t["track"]): t["segments"] for t in timeline["tracks"]}
     assert [s["end"] for s in by_type[("video", 0)]] == [3, 5]
     assert by_type[("audio", 0)][0]["volume"] == 0.5

@@ -69,12 +69,14 @@ def capcut_running() -> bool:
     """True when a CapCut process exists. Errs toward True if we cannot tell."""
     try:
         if sys.platform == "win32":
-            out = subprocess.run(
+            listed = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq CapCut.exe", "/NH", "/FO", "CSV"],
                 capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).stdout
-            return "capcut.exe" in out.lower()
+            )
+            if listed.returncode != 0:
+                return True  # the list could not be read, which is not the same as "not running"
+            return "capcut.exe" in listed.stdout.lower()
         # Match the process name exactly. Matching the whole command line (-f) would also find
         # this server, whose own command line contains "capcut".
         out = subprocess.run(["pgrep", "-ix", "capcut"], capture_output=True, text=True, timeout=10,

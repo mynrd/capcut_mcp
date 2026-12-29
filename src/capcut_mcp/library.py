@@ -538,13 +538,17 @@ def copy_segment(project: Project, source_project: str, ref: str, start: float |
     seg["group_id"] = ""
     renamed: dict[str, str] = {}
     for old in [original.get("material_id"), *(original.get("extra_material_refs") or [])]:
-        found = source.find_material(old) if old else None
-        if not found:
+        if not old or old in renamed:
             continue
-        group, item = found
-        clone = copy.deepcopy(item)
-        clone["id"] = renamed[old] = schema.new_id()
-        project.materials.setdefault(group, []).append(clone)
+        # A mask can sit in two lists under one id, so every list holding the id is copied.
+        for group, items in source.materials.items():
+            if not isinstance(items, list):
+                continue
+            item = next((m for m in items if isinstance(m, dict) and m.get("id") == old), None)
+            if item is not None:
+                clone = copy.deepcopy(item)
+                clone["id"] = renamed.setdefault(old, schema.new_id())
+                project.materials.setdefault(group, []).append(clone)
     seg["material_id"] = renamed.get(original.get("material_id"), original.get("material_id"))
     seg["extra_material_refs"] = [renamed[r] for r in original.get("extra_material_refs") or []
                                   if r in renamed]

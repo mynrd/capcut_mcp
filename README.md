@@ -72,17 +72,19 @@ then stops new sessions from connecting. With it the environment is only changed
   for mistakes, check the whole setup.
 - **Build a timeline:** add videos and images in order, insert between clips, overlays on higher
   tracks, music and voice-over with volume and fades, titles, subtitles from a list or `.srt`.
-- **Edit:** trim, split, cut out a time range (on one track or all), move, reorder, delete,
-  replace a clip's file, freeze a frame, change speed. Many edits can go in one batch: one save,
-  one undo step, all or nothing.
-- **Frame and animate:** position, scale, rotate, opacity, mirror, crop, blurred or coloured
-  background, fade in and out, keyframe animation, masks (circle, rectangle, heart, star, line,
-  band), chroma key for green-screen footage.
+- **Edit:** trim, split, cut out a time range (on one track or all), move, shift a whole track,
+  reorder, delete, replace a clip's file, freeze a frame, change speed. Many edits can go in
+  one batch: one save, one undo step, all or nothing, with steps that build on each other and
+  a dry run that saves nothing.
+- **Frame and animate:** position, scale, rotate, opacity, mirror, crop, fill the frame, blurred
+  or coloured background, fade in and out, keyframe animation, masks (circle, rectangle, heart,
+  star, line, band), chroma key for green-screen footage.
 - **Text:** fonts, outline, background, shadow, spacing, and single words or phrases highlighted
-  in another colour.
+  in another colour. Every caption on a track can be restyled or moved in one go.
 - **Listen:** find silences, scene cuts and loudness in a file; remove the pauses from a talking
-  clip; lower music while a voice plays; with the optional speech package, transcribe speech
-  and write captions timed to it.
+  clip; lower music while a voice plays; with the optional speech package, transcribe speech,
+  read what is said on the timeline to cut by the words, and write captions timed to the
+  speech, line by line or word by word.
 - **Speak:** turn text into a voice-over with the voices built into Windows, or read a
   project's captions aloud, each sentence starting with its caption and sped up where it would
   run into the next. Free and offline, but the voices sound synthetic.
@@ -143,6 +145,8 @@ then stops new sessions from connecting. With it the environment is only changed
   restored into a new project that reuses its name.
 - Edits of one project take turns, across tool calls sent in parallel and across several
   server processes, so one cannot write over another.
+- If the project was saved in CapCut while an edit was being prepared, the edit is refused
+  instead of writing an older copy over that work.
 - Files are written to a temporary name and then swapped in, so a crash cannot leave half a file.
 - Nothing is ever deleted from a project folder, and there is no tool that deletes a project.
 - Media files are referenced where they are. Moving or deleting them breaks the project, as it

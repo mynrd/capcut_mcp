@@ -2,15 +2,15 @@
 
 Generated from the server by `tools/gen_tool_reference.py`; do not edit by hand.
 
-The server has 57 tools. Most take `project`, the name of a CapCut project as shown by `list_projects`. `segment` is a segment id from `get_timeline`; its first 8 characters are enough. All times are in seconds. See the [usage guide](usage.md) for how the pieces fit together.
+The server has 59 tools. Most take `project`, the name of a CapCut project as shown by `list_projects`. `segment` is a segment id from `get_timeline`; its first 8 characters are enough. All times are in seconds. See the [usage guide](usage.md) for how the pieces fit together.
 
 ## Contents
 
 - **Projects:** [`list_projects`](#list_projects), [`create_project`](#create_project), [`duplicate_project`](#duplicate_project), [`get_timeline`](#get_timeline), [`set_canvas`](#set_canvas), [`relink_media`](#relink_media), [`check_project`](#check_project), [`doctor`](#doctor)
 - **Undo, checkpoints and batches:** [`undo`](#undo), [`redo`](#redo), [`checkpoint`](#checkpoint), [`batch`](#batch)
-- **Looking at and listening to media:** [`probe_media`](#probe_media), [`extract_frames`](#extract_frames), [`preview_timeline`](#preview_timeline), [`render_preview`](#render_preview), [`analyze_media`](#analyze_media), [`transcribe_media`](#transcribe_media), [`list_fonts`](#list_fonts)
+- **Looking at and listening to media:** [`probe_media`](#probe_media), [`extract_frames`](#extract_frames), [`preview_timeline`](#preview_timeline), [`render_preview`](#render_preview), [`analyze_media`](#analyze_media), [`transcribe_media`](#transcribe_media), [`get_transcript`](#get_transcript), [`list_fonts`](#list_fonts)
 - **Adding clips, audio and text:** [`add_clips`](#add_clips), [`add_audio`](#add_audio), [`add_voiceover`](#add_voiceover), [`list_voices`](#list_voices), [`add_text`](#add_text), [`add_captions`](#add_captions), [`auto_captions`](#auto_captions), [`update_text`](#update_text), [`export_captions`](#export_captions)
-- **Cutting and arranging:** [`trim_segment`](#trim_segment), [`split_segment`](#split_segment), [`cut_range`](#cut_range), [`cut_silence`](#cut_silence), [`move_segment`](#move_segment), [`delete_segments`](#delete_segments), [`arrange_track`](#arrange_track), [`replace_media`](#replace_media), [`freeze_frame`](#freeze_frame)
+- **Cutting and arranging:** [`trim_segment`](#trim_segment), [`split_segment`](#split_segment), [`cut_range`](#cut_range), [`cut_silence`](#cut_silence), [`move_segment`](#move_segment), [`shift_segments`](#shift_segments), [`delete_segments`](#delete_segments), [`arrange_track`](#arrange_track), [`replace_media`](#replace_media), [`freeze_frame`](#freeze_frame)
 - **Speed and sound:** [`set_speed`](#set_speed), [`set_volume`](#set_volume), [`set_track_volume`](#set_track_volume), [`duck_audio`](#duck_audio), [`set_audio_effect`](#set_audio_effect)
 - **Framing and animation:** [`set_transform`](#set_transform), [`crop_segment`](#crop_segment), [`set_background`](#set_background), [`fade_segment`](#fade_segment), [`set_keyframes`](#set_keyframes), [`set_mask`](#set_mask), [`set_chroma_key`](#set_chroma_key), [`clear_segment`](#clear_segment)
 - **CapCut library items:** [`list_library`](#list_library), [`add_transition`](#add_transition), [`add_animation`](#add_animation), [`add_effect`](#add_effect), [`add_filter`](#add_filter), [`set_blend_mode`](#set_blend_mode), [`copy_segment`](#copy_segment)
@@ -29,15 +29,16 @@ Takes no parameters.
 
 Create a new, empty CapCut project.
 
-The canvas takes the size of the first clip added unless set_canvas is called, so width and
-height only matter for projects that start with text or images. Common sizes: 1920x1080
-(landscape), 1080x1920 (vertical, for Reels/TikTok/Shorts), 1080x1080 (square).
+Give `width` and `height` to fix the frame size: 1080x1920 (vertical, for Reels, TikTok and
+Shorts), 1920x1080 (landscape), 1080x1080 (square). Footage of another shape then sits
+inside the frame with bars, until set_transform fit="fill" or set_background deals with
+them. Leave both out and the project takes the size of the first clip added.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `name` | text | required |  |
-| `width` | whole number | `1920` |  |
-| `height` | whole number | `1080` |  |
+| `width` | whole number | optional |  |
+| `height` | whole number | optional |  |
 | `fps` | number | `30.0` |  |
 
 ### duplicate_project
@@ -169,13 +170,25 @@ Each edit names an editing tool and gives its parameters without `project`, for 
 {"tool": "add_transition", "args": {"segment": "7E5CA538", "name": "叠化"}}. They run in
 order on the same copy of the project, so a later edit sees what an earlier one did. If any
 edit fails, nothing is saved and the error says which one. Use it for repeated edits such
-as a transition on every cut, many trims or many titles. Segment ids that an earlier step
-creates are not known in advance; put edits that need them in a second batch.
+as a transition on every cut, many trims or many titles.
+
+A step can use what an earlier step returned. Give the earlier step an `id` and refer to
+its result as "$id.path": {"id": "intro", "tool": "add_clips", "args": {"clips": [...]}}
+followed by {"tool": "fade_segment", "args": {"segment": "$intro.segments[0].id",
+"fade_in": 0.5}}. This is how a clip is added and then framed, or split and one of its
+pieces removed, in a single undo step. Each step's result is the one the tool returns when
+called alone; `steps` in the answer shows them.
+
+dry_run=true runs every edit and saves nothing: the answer shows what each step would do
+and what check_project would say about the result. Use it before a large or destructive
+batch. (Steps that make files, such as a freeze frame's still or a voice-over, still make
+them; the project itself is untouched.)
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
 | `edits` | list of BatchEdit | required |  |
+| `dry_run` | true/false | `false` |  |
 
 ## Looking at and listening to media
 
@@ -301,6 +314,33 @@ missing the error says how to install it. To subtitle a project, auto_captions i
 | `language` | text | optional |  |
 | `model` | text | `base` |  |
 | `start` | number | `0.0` |  |
+| `end` | number | optional |  |
+| `words` | true/false | `false` |  |
+
+### get_transcript
+
+Say what is spoken on a project's track and when, in timeline seconds.
+
+Unlike transcribe_media, which reads one file in the file's own time, this follows every
+clip on the track through its trimming, position and speed, so the times can be used
+directly: cut_range from a line's start to its end (with all_tracks=true) removes that
+sentence, split_segment cuts on it, add_text puts a title on it. Each line also names the
+clip it is spoken in. `start`/`end` narrow it to a stretch of the timeline; words=true adds
+every single word with its timing, for cutting on exact words. `type` and `track` say where
+the speech is (default: the main video track). `language` and `model` work as in
+transcribe_media, and it needs the same optional speech package. Run it again after cuts:
+the times change with the edit.
+
+*Does not change the project.*
+
+| Parameter | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `project` | text | required |  |
+| `type` | "video" / "audio" | `video` |  |
+| `track` | whole number | `0` |  |
+| `language` | text | optional |  |
+| `model` | text | `base` |  |
+| `start` | number | optional |  |
 | `end` | number | optional |  |
 | `words` | true/false | `false` |  |
 
@@ -451,8 +491,9 @@ Give either `captions` (text with start and end timeline times) or `srt_path` (a
 file). `offset` shifts every caption by that many seconds, for a subtitle file timed
 against footage that starts later on the timeline. They are placed low in the frame with a
 black outline by default. `highlight` lists words or phrases to show in `highlight_color`
-(default yellow) wherever they occur. Captions must not overlap each other in time. To
-write captions from what is said in the footage, use auto_captions.
+(default yellow) wherever they occur. Captions must not overlap each other in time; one
+that begins a moment before the previous one ends, as in many subtitle files, starts where
+that one ends. To write captions from what is said in the footage, use auto_captions.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -481,8 +522,11 @@ Write subtitles from what is said on a track, timed to the speech.
 Listens to every clip on the given video or audio track (default: the main video track),
 follows each clip's trimming and speed, and adds short caption lines where the words are
 spoken. `max_chars` and `max_duration` limit how much goes into one line; short lines of
-about 20 characters suit vertical video. The captions go on a new text track unless
-`text_track` is given. `language` and `model` work as in transcribe_media. Needs the
+about 20 characters suit vertical video. `max_words` limits the words in a line as well:
+1 to 3 gives the fast word-by-word captions common on Reels, TikTok and Shorts, usually
+with a larger `size`, uppercase=true and y near 0. The captions go on a new text track
+unless `text_track` is given. Restyle or move them all later with update_text and
+set_transform given that track. `language` and `model` work as in transcribe_media. Needs the
 optional speech package; if it is missing the error says how to install it. Run it after
 cutting, so the captions match the final timing.
 
@@ -495,6 +539,8 @@ cutting, so the captions match the final timing.
 | `model` | text | `base` |  |
 | `max_chars` | whole number | `32` |  |
 | `max_duration` | number | `4.0` |  |
+| `max_words` | whole number | optional |  |
+| `uppercase` | true/false | `false` |  |
 | `text_track` | whole number | optional |  |
 | `y` | number | `-0.75` |  |
 | `size` | number | `8.0` |  |
@@ -509,7 +555,10 @@ cutting, so the captions match the final timing.
 
 Change the wording or style of an existing text segment. Only what is given changes.
 
-stroke_width=0 removes the outline; background_opacity=0 removes the background.
+Give `segment` for one text, or `track` instead to give every text on that text track the
+same change of look in one call: the way to restyle all the captions (new wording is for
+one segment only). stroke_width=0 removes the outline; background_opacity=0 removes the
+background.
 `highlight` lists words or phrases to show in `highlight_color`; an empty list removes the
 highlighting. New wording puts the whole text back in one style, so pass `highlight` again
 with it. Use set_transform to move or resize text, and trim_segment or move_segment for
@@ -518,7 +567,7 @@ its timing.
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
-| `segment` | text | required |  |
+| `segment` | text | optional |  |
 | `text` | text | optional |  |
 | `size` | number | optional |  |
 | `color` | text | optional |  |
@@ -538,6 +587,7 @@ its timing.
 | `wrap_width` | number | optional |  |
 | `highlight` | list of text | optional |  |
 | `highlight_color` | text | optional |  |
+| `track` | whole number | optional |  |
 
 ### export_captions
 
@@ -561,7 +611,10 @@ Change which part of a clip plays, or how long text or an image stays on screen.
 For video and audio, `source_start` and `source_end` are positions in the media file: raise
 source_start to cut the beginning off, lower source_end to cut the end off. `duration` sets
 the length on the timeline instead and is the only option for text and images. The segment
-keeps its timeline start. With ripple, later segments on the track move to stay adjacent.
+keeps its timeline start. With ripple, later segments on the track move by as much as the
+length changed. Left out, ripple is on for the main video track and off for every other
+track, so a caption or a sound made longer or shorter does not push the ones after it out
+of time; without ripple the new length must fit before the next segment.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -570,17 +623,20 @@ keeps its timeline start. With ripple, later segments on the track move to stay 
 | `source_start` | number | optional |  |
 | `source_end` | number | optional |  |
 | `duration` | number | optional |  |
-| `ripple` | true/false | `true` |  |
+| `ripple` | true/false | optional |  |
 
 ### split_segment
 
-Cut one segment into two at a timeline time, so each part can be edited or removed alone.
+Cut one segment at a timeline time, so each part can be edited or removed alone.
+
+`at` can be a list of times to cut it into several pieces in one call, for example on the
+beats of the music. The result lists every piece with its new id, in order.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
 | `segment` | text | required |  |
-| `at` | number | required |  |
+| `at` | number or list of number | required |  |
 
 ### cut_range
 
@@ -589,6 +645,8 @@ Remove everything between two timeline times, e.g. a mistake from 12s to 15.5s.
 Segments reaching into the range are split at its edges and the part inside is removed. By
 default this affects one track; all_tracks=true cuts the same range out of every track so
 picture, sound and text stay in step. With ripple, what follows moves earlier to close the gap.
+`deleted` lists what was removed; `segments` are the segments now on either side of the
+cut on that track, for a transition or a fade across it.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -634,15 +692,39 @@ The destination must be free. To change the order of clips on a track, arrange_t
 | `start` | number | optional |  |
 | `track` | whole number | optional |  |
 
+### shift_segments
+
+Move every segment on a track earlier or later by the same amount, keeping their spacing.
+
+`by` is in seconds: positive is later, negative is earlier. Use it to bring all captions
+0.3 seconds forward, or to slide the music. With `start`, only the segments that begin at
+or after that timeline time move, which opens a gap there (positive `by`) or closes one
+(negative). all_tracks=true moves every track the same way: with `start` it makes room in
+the middle of the whole edit, the opposite of cut_range with all_tracks. Nothing may end
+up before 0 or on top of a segment that stays; the error says how much room there is.
+
+| Parameter | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `project` | text | required |  |
+| `by` | number | required |  |
+| `type` | "video" / "audio" / "text" / "effect" / "filter" / "sticker" / "adjust" | `video` |  |
+| `track` | whole number | `0` |  |
+| `start` | number | optional |  |
+| `all_tracks` | true/false | `false` |  |
+
 ### delete_segments
 
-Remove segments from the timeline. With ripple, later segments on the same track close the gap.
+Remove segments from the timeline.
+
+With ripple, later segments on the same track close the gap. Left out, ripple is on for the
+main video track and off for every other track: deleting a caption, a sound or an overlay
+leaves the others where they are.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
 | `segments` | list of text | required |  |
-| `ripple` | true/false | `true` |  |
+| `ripple` | true/false | optional |  |
 
 ### arrange_track
 
@@ -694,14 +776,18 @@ the track later. The still image is saved in this server's data folder.
 
 Speed a video or audio clip up or slow it down. 2 plays twice as fast, 0.5 at half speed.
 
-The clip's length on the timeline changes; with ripple the later segments on its track follow.
+Give `speed`, or `duration` instead: the length in seconds the clip should last, and the
+speed is worked out from it ("make this clip fill 3 seconds"). The clip's length on the
+timeline changes; with ripple the later segments on its track follow. Left out, ripple is
+on for the main video track and off for every other track.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
 | `segment` | text | required |  |
-| `speed` | number | required |  |
-| `ripple` | true/false | `true` |  |
+| `speed` | number | optional |  |
+| `duration` | number | optional |  |
+| `ripple` | true/false | optional |  |
 
 ### set_volume
 
@@ -773,12 +859,16 @@ clear_segment what=["audio_effects"].
 Move, resize, rotate, fade or mirror a video, image or text segment.
 
 scale 1 is the fitted size, 0.5 half of it. rotation is in degrees, clockwise. opacity runs
-0 to 1.
+0 to 1. For a video or image clip, fit="fill" works the scale out so the picture covers the
+whole frame with the overhang cut off (landscape footage in a vertical project, without
+bars), and fit="fit" goes back to the whole picture; both centre the clip unless x or y is
+given. Give `type` and `track` instead of `segment` to apply the same change to every
+segment on a track: all captions lower in the frame, every clip filling the frame.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `project` | text | required |  |
-| `segment` | text | required |  |
+| `segment` | text | optional |  |
 | `x` | number | optional |  |
 | `y` | number | optional |  |
 | `scale` | number | optional |  |
@@ -786,6 +876,9 @@ scale 1 is the fitted size, 0.5 half of it. rotation is in degrees, clockwise. o
 | `opacity` | number | optional |  |
 | `flip_horizontal` | true/false | optional |  |
 | `flip_vertical` | true/false | optional |  |
+| `fit` | "fit" / "fill" | optional |  |
+| `type` | "video" / "text" / "sticker" | optional |  |
+| `track` | whole number | optional |  |
 
 ### crop_segment
 
@@ -1052,6 +1145,7 @@ had in the source project.
 | --- | --- | --- | --- |
 | `tool` | text | required | Name of an editing tool, for example add_transition. |
 | `args` | object | optional | That tool's parameters, without `project`. |
+| `id` | text | optional | A name for this step. A later step can then use what this one returns, for example "$intro.segments[0].id" for the id of the segment a step named intro added. |
 
 ### Caption
 

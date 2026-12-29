@@ -56,6 +56,9 @@ def check(project: Project) -> dict:
             if kind in ("video", "audio") and material and material.get("type") != "photo":
                 source = seg.get("source_timerange")
                 total = int(material.get("duration") or 0)
+                if source and source.get("duration", 0) <= 0 < length:
+                    problems.append(f"{label} on {where} has a place on the timeline but no "
+                                    "footage to show. Delete it, or trim it to give it some.")
                 if source and total and source["start"] + source["duration"] > total + frame:
                     problems.append(
                         f"{label} on {where} plays to {_seconds(source['start'] + source['duration'])}s "

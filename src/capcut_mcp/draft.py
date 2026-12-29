@@ -32,6 +32,10 @@ META_FILE = "draft_meta_info.json"
 MAX_BACKUPS = 100          # undo steps kept per project
 MAX_REDO = 20
 MAX_AUTO_CHECKPOINTS = 10  # copies kept automatically when an undo discards work done in CapCut
+CAPTION_SLACK = 0.1        # seconds a caption may begin before the one before it ends
+FRAME_SLACK = 1e-4         # frames; what whole-microsecond times can be off by
+EDGE_SNAP = 0.25           # frames; a time this close to where a segment begins or ends means that place
+AUTO_CHECKPOINT = "auto before-undo"
 LAST_WRITTEN = "last-written.snapshot"
 LOCK_WAIT_SECONDS = 30.0
 CANVAS_RATIOS = {"16:9": 16 / 9, "9:16": 9 / 16, "1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4,
@@ -55,7 +59,18 @@ def _read_json(path: Path) -> dict:
 
 
 def _encode(data: dict) -> bytes:
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    """A project as the bytes that go to disk.
+
+    Python would write a number that is not finite as NaN or Infinity, which is not JSON:
+    CapCut could not read the project again. Tool arguments are checked before they get here;
+    this is the last line of defence.
+    """
+    try:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError:
+        raise CapCutError(
+            "Nothing was saved: one of the numbers given is not a real number (NaN or infinity). "
+            "Give plain finite numbers.") from None
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -183,6 +198,18 @@ def list_projects() -> list[dict]:
     return out
 
 
+def _disk_stamp(folder: Path) -> tuple:
+    """When each copy of a project's timeline was last written, and how big it is."""
+    stamp = []
+    for file in _content_files(folder):
+        try:
+            found = file.stat()
+            stamp.append((file.name, file.parent.name, found.st_mtime_ns, found.st_size))
+        except OSError:
+            stamp.append((file.name, file.parent.name, None, None))
+    return tuple(stamp)
+
+
 def _newest(files: list[Path]) -> Path:
     existing = [f for f in files if f.is_file()]
     if not existing:
@@ -294,6 +321,7 @@ class Session:
             self._lock.release()
             raise
         self.dirty = False
+        self._held = True
 
     def activate(self) -> contextvars.Token:
         return _SESSION.set(self)
@@ -305,14 +333,17 @@ class Session:
     def commit(self) -> bool:
         """Write the project if anything changed. Returns whether it was written."""
         try:
-            if self.dirty:
-                self.project._write()
-            return self.dirty
+            return self.project._write() if self.dirty else False
         finally:
-            self._lock.release()
+            self.abort()
 
     def abort(self) -> None:
-        self._lock.release()
+        """Let go of the project. Safe to call more than once: a batch that is cancelled at any
+        point ends here, and a lock released twice would raise, one never released would block
+        every later edit of the project until the server restarts."""
+        if self._held:
+            self._held = False
+            self._lock.release()
 
 
 # ------------------------------------------------------------- stored versions (undo)
@@ -359,6 +390,7 @@ class Project:
         self.content = content
         self._new_bin_entries: list[dict] = []
         self._relinked: dict[str, str] = {}  # old media path -> new, for the media bin
+        self._stamp: tuple | None = None  # the timeline files as they were when this was read
 
     # -- opening and creating ------------------------------------------------------
 
@@ -368,13 +400,18 @@ class Project:
         session = _SESSION.get()
         if session is not None and session.folder == folder and getattr(session, "project", None):
             return session.project  # a batch is running: keep working on its in-memory copy
+        stamp = _disk_stamp(folder)
         content = _read_json(_newest(_content_files(folder)))
-        if "tracks" not in content or "materials" not in content:
+        if not isinstance(content.get("tracks"), list) or not isinstance(content.get("materials"), dict):
             raise CapCutError(f"'{folder.name}' is not in a project format this server understands.")
-        return cls(folder, content)
+        project = cls(folder, content)
+        project._stamp = stamp
+        return project
 
     @classmethod
-    def create(cls, name: str, width: int, height: int, fps: float) -> Project:
+    def create(cls, name: str, width: int, height: int, fps: float, keep_size: bool = False) -> Project:
+        """A new, empty project. With `keep_size` the frame keeps the size given; without it
+        the first clip added decides the size, as in a project started in CapCut."""
         name = _check_name(name)
         if width < 16 or height < 16:
             raise CapCutError("Canvas width and height must be at least 16 pixels.")
@@ -388,7 +425,9 @@ class Project:
         content = schema.template("empty_draft")
         content["id"] = timeline_id
         content["fps"] = float(fps)
-        content["canvas_config"].update(width=int(width), height=int(height), ratio="original")
+        content["canvas_config"].update(
+            width=int(width), height=int(height),
+            ratio=_canvas_ratio(width, height) if keep_size else "original")
         for key, value in _local_platform(root).items():
             content[key] = value
 
@@ -418,7 +457,9 @@ class Project:
         (folder / "draft_settings").write_text(
             f"[General]\ndraft_create_time={seconds}\ndraft_last_edit_time={seconds}\n"
             "real_edit_seconds=0\nreal_edit_keys=1\n", encoding="utf-8")
-        return cls(folder, content)
+        project = cls(folder, content)
+        project._stamp = _disk_stamp(folder)
+        return project
 
     @classmethod
     def duplicate(cls, source: str, new_name: str) -> Project:
@@ -526,7 +567,9 @@ class Project:
         """
         if speed == 1.0:
             return source_length
-        frames = max(1, math.ceil(source_length / speed * self.fps / 1_000_000 - 1e-6))
+        # Times are whole microseconds, so a source that is exactly 122 frames long can read a
+        # few microseconds over. Those must not round 61 frames up to 62.
+        frames = max(1, math.ceil(source_length / speed * self.fps / 1_000_000 - FRAME_SLACK))
         return int(frames * 1_000_000 / self.fps + 1e-6)
 
     # -- timeline arithmetic ---------------------------------------------------------
@@ -544,6 +587,19 @@ class Project:
 
     def _label(self, seg: dict) -> str:
         return f"{seg['id'][:8]} ({_seconds(self._start(seg))}s-{_seconds(self._end(seg))}s)"
+
+    def _snap(self, track: dict, moment: int, ignore: dict | None = None) -> int:
+        """A timeline time, moved onto a segment's start or end when it is all but there.
+
+        Clips are chained in whole microseconds, not whole frames, because a file's length is
+        rarely a whole number of frames: three 31-frame clips end at 3.099999s. get_timeline
+        shows that as 3.1, and 3.1 asked for again lands one microsecond inside the next clip.
+        A time within a quarter of a frame of an edge is taken to mean the edge.
+        """
+        reach = round(1_000_000 / self.fps * EDGE_SNAP)
+        edges = [edge for seg in track.get("segments", []) if seg is not ignore
+                 for edge in (self._start(seg), self._end(seg)) if abs(edge - moment) <= reach]
+        return min(edges, key=lambda edge: abs(edge - moment)) if edges else moment
 
     def _require_free(self, track: dict, start: int, duration: int, ignore: dict | None = None) -> None:
         for seg in track["segments"]:
@@ -571,6 +627,21 @@ class Project:
             for seg in track["segments"]:
                 if seg is not ignore and self._start(seg) >= from_us:
                     seg["target_timerange"]["start"] += delta
+
+    def _ripples(self, track: dict, ripple: bool | None) -> bool:
+        """Whether an edit on this track moves the later segments along.
+
+        Left open (None) it follows CapCut: the main video track closes up by itself, every
+        other track keeps its segments where they are. Captions, music and overlays are timed
+        against the picture, so shifting them because one of them changed would break that.
+        """
+        if ripple is None:
+            return self.is_main(track)
+        return bool(ripple)
+
+    def is_main(self, track: dict) -> bool:
+        video = self.tracks("video")
+        return bool(video) and video[0] is track
 
     def _place(self, track: dict, seg: dict) -> None:
         kind, index = self._track_position(track)
@@ -645,7 +716,7 @@ class Project:
         if start_us is not None:
             begin = start_us  # exact microseconds, used to chain clips without frame rounding
         else:
-            begin = self._track_end(target) if start is None else self.us(start)
+            begin = self._track_end(target) if start is None else self._snap(target, self.us(start))
         self._make_room(target, begin, length, ripple)
 
         material = self._media_material("videos", info)
@@ -671,7 +742,7 @@ class Project:
         source_begin, source_length = self._source_window(
             info.duration_us, source_start, source_end, duration, speed)
         length = self._speed_length(source_length, speed)
-        begin = self._track_end(target) if start is None else self.us(start)
+        begin = self._track_end(target) if start is None else self._snap(target, self.us(start))
         self._require_free(target, begin, length)
 
         material = self._media_material("audios", info)
@@ -694,13 +765,29 @@ class Project:
             if value is not None:
                 fade[key] = min(self.us(value), length)
 
+    def _fit_fade(self, seg: dict) -> None:
+        """Keep a clip's audio fades inside it after it got shorter."""
+        fade = self._helper(seg, "audio_fades")
+        if not fade:
+            return
+        length = seg["target_timerange"]["duration"]
+        lead, tail = int(fade.get("fade_in_duration") or 0), int(fade.get("fade_out_duration") or 0)
+        if lead + tail > length:  # share a clip too short for both, as animations do
+            lead = length * lead // (lead + tail)
+            tail = length - lead
+            fade.update(fade_in_duration=lead, fade_out_duration=tail)
+
     # -- text ------------------------------------------------------------------------
 
-    def add_text(self, text: str, *, start: float, duration: float, track: int = 0,
+    def add_text(self, text: str, *, start: float = 0.0, duration: float = 0.0, track: int = 0,
                  x: float = 0.0, y: float = 0.0, scale: float = 1.0, rotation: float = 0.0,
-                 opacity: float = 1.0, kind: str = "text", **style) -> dict:
+                 opacity: float = 1.0, kind: str = "text", span_us: tuple[int, int] | None = None,
+                 **style) -> dict:
         target = self.track("text", track, create=True)
-        begin, length = self.us(start), self.us(duration)
+        if span_us is not None:
+            begin, length = span_us[0], span_us[1] - span_us[0]  # exact, already on the frame grid
+        else:
+            begin, length = self.us(start), self.us(duration)
         if length <= 0:
             raise CapCutError("Text needs a duration greater than 0.")
         self._require_free(target, begin, length)
@@ -711,6 +798,57 @@ class Project:
         self._place(target, seg)
         self._apply_transform(seg, x=x, y=y, scale=scale, rotation=rotation, opacity=opacity)
         return seg
+
+    def add_captions(self, cues: list[tuple[float, float, str]], *, track: int = 0,
+                     offset: float = 0.0, **options) -> list[dict]:
+        """Add many timed lines to one text track. `cues` are (start, end, text) in seconds.
+
+        Both ends of a cue are put on the frame grid on their own. Placing a cue by its start
+        and its length rounds twice, which made a cue run one frame into the next one that
+        begins exactly where it ends, as the cues of most subtitle files do. A cue that begins
+        up to CAPTION_SLACK before the previous one ends (subtitle files often overlap by a few
+        milliseconds) starts where that one ends.
+        """
+        frame = round(1_000_000 / self.fps)
+        slack = max(self.us(CAPTION_SLACK), frame)
+        added: list[dict] = []
+        cursor, previous = 0, ""
+        for begin, end, text in sorted(cues):
+            label = text.strip().replace("\n", " ")[:30]
+            if end <= begin:
+                raise CapCutError(f"Caption '{label}' ends before it starts.")
+            if begin + offset < 0:
+                raise CapCutError(f"With offset {offset}, caption '{label}' would start before 0.")
+            start_us, end_us = self.us(begin + offset), self.us(end + offset)
+            if added and start_us < cursor:
+                if cursor - start_us > slack:
+                    raise CapCutError(
+                        f"Caption '{label}' ({begin}s) starts before '{previous}' has ended. "
+                        "Captions on one track cannot overlap: fix the times, or put the lines "
+                        "that are on screen together on different tracks.")
+                start_us = cursor
+            end_us = max(end_us, start_us + frame)
+            seg = self.add_text(text, track=track, kind="subtitle", span_us=(start_us, end_us),
+                                **options)
+            cursor, previous = end_us, label
+            added.append(seg)
+        return added
+
+    def update_texts(self, track: int, **style) -> list[dict]:
+        """Give every text on one track the same change of look."""
+        if "text" in style:
+            raise CapCutError("New wording is for one segment. Leave `text` out to restyle a "
+                              "whole track.")
+        target = self.track("text", track)
+        changed = []
+        for seg in sorted(target["segments"], key=self._start):
+            material = self._main_material(target, seg)
+            if material is not None:
+                schema.apply_text_style(material, **style)
+                changed.append(seg)
+        if not changed:
+            raise CapCutError(f"Text track {track} has no text on it.")
+        return changed
 
     def update_text(self, ref: str, **style) -> dict:
         track, seg = self.find(ref)
@@ -730,10 +868,13 @@ class Project:
         return track.get("type") == "video" and bool(material) and material.get("type") == "photo"
 
     def trim(self, ref: str, *, source_start: float | None = None, source_end: float | None = None,
-             duration: float | None = None, ripple: bool = True) -> dict:
+             duration: float | None = None, ripple: bool | None = None) -> dict:
         track, seg = self.find(ref)
+        ripple = self._ripples(track, ripple)
         if source_start is None and source_end is None and duration is None:
             raise CapCutError("Give source_start, source_end or duration.")
+        if source_end is not None and duration is not None:
+            raise CapCutError("source_end and duration both say where the clip ends. Give one of them.")
         old_length, old_end = seg["target_timerange"]["duration"], self._end(seg)
 
         if self._is_still(track, seg) or not seg.get("source_timerange"):
@@ -769,6 +910,7 @@ class Project:
         seg["target_timerange"]["duration"] = length
         self._rebase_keyframes(seg, 0, length)
         self._refit_animations(seg, old_length)
+        self._fit_fade(seg)
         if ripple:
             self._shift(track, old_end, length - old_length, ignore=seg)
         else:
@@ -777,11 +919,28 @@ class Project:
 
     def split(self, ref: str, at: float) -> tuple[dict, dict]:
         track, seg = self.find(ref)
-        cut = self.us(at)
+        cut = self._snap(track, self.us(at))
         if not self._start(seg) < cut < self._end(seg):
             raise CapCutError(
                 f"{at}s is not inside segment {self._label(seg)}; split points must fall within it.")
         return self._split_at(track, seg, cut)
+
+    def split_many(self, ref: str, times: list[float]) -> list[dict]:
+        """Cut one segment at several timeline times. Returns the pieces in order."""
+        track, seg = self.find(ref)
+        cuts = sorted({self._snap(track, self.us(at)) for at in times})
+        if not cuts:
+            raise CapCutError("Give at least one time to split at.")
+        outside = [at for at in cuts if not self._start(seg) < at < self._end(seg)]
+        if outside:
+            raise CapCutError(
+                f"{_seconds(outside[0])}s is not inside segment {self._label(seg)}; split points "
+                "must fall within it.")
+        pieces = [seg]
+        for cut in cuts:
+            left, right = self._split_at(track, pieces[-1], cut)
+            pieces[-1:] = [left, right]
+        return pieces
 
     def _split_at(self, track: dict, seg: dict, cut: int) -> tuple[dict, dict]:
         left_length = cut - self._start(seg)
@@ -807,7 +966,12 @@ class Project:
             speed = float(seg.get("speed") or 1.0)
             source = seg["source_timerange"]
             used = left_length if speed == 1.0 else round(left_length * speed)
-            used = min(used, source["duration"])
+            if not 0 < used < source["duration"]:
+                # Rounding the clip's length up to a whole frame can leave the last frame with
+                # almost no footage behind it. Share the footage out by length instead, so
+                # neither half ends up with a place on the timeline and nothing to show.
+                share = round(source["duration"] * left_length / (left_length + right_length))
+                used = max(1, min(source["duration"] - 1, share))
             right["source_timerange"] = {"start": source["start"] + used,
                                          "duration": source["duration"] - used}
             source["duration"] = used
@@ -825,6 +989,8 @@ class Project:
         if left_fade and right_fade:
             left_fade["fade_out_duration"] = 0
             right_fade["fade_in_duration"] = 0
+            self._fit_fade(seg)
+            self._fit_fade(right)
 
         track["segments"].append(right)
         return seg, right
@@ -851,7 +1017,7 @@ class Project:
             raise CapCutError("Give a new start time, a new track, or both.")
         kind = origin.get("type")
         target = origin if track is None else self.track(kind, track, create=True)
-        begin = self._start(seg) if start is None else self.us(start)
+        begin = self._start(seg) if start is None else self._snap(target, self.us(start), ignore=seg)
         self._require_free(target, begin, seg["target_timerange"]["duration"], ignore=seg)
         if target is not origin:
             origin["segments"].remove(seg)
@@ -859,14 +1025,57 @@ class Project:
         self._place(target, seg)
         return seg
 
-    def delete(self, refs: list[str], ripple: bool = True) -> list[str]:
+    def shift(self, by: float, *, kind: str = "video", track: int = 0, start: float | None = None,
+              all_tracks: bool = False) -> dict:
+        """Move every segment on a track (or on all tracks) by `by` seconds, keeping the
+        spacing between them. With `start`, only what begins at or after that time moves:
+        a positive `by` then opens a gap there, on all tracks the opposite of cut_range."""
+        delta = self.us(abs(by)) * (1 if by >= 0 else -1)
+        if not delta:
+            raise CapCutError("Give the amount to move by, in seconds: positive is later, "
+                              "negative is earlier.")
+        targets = list(self.content["tracks"]) if all_tracks else [self.track(kind, track)]
+        moved = 0
+        for target in targets:
+            where = "{} track {}".format(*self._track_position(target))
+            first = 0 if start is None else self._snap(target, self.us(start))
+            moving = [seg for seg in target["segments"] if self._start(seg) >= first]
+            staying = [seg for seg in target["segments"] if self._start(seg) < first]
+            if not moving:
+                continue
+            if start is not None and any(self._end(seg) > first for seg in staying):
+                inside = next(seg for seg in staying if self._end(seg) > first)
+                raise CapCutError(
+                    f"{_seconds(first)}s falls inside segment {self._label(inside)} on {where}. "
+                    "Split it there first, or pick a time between segments.")
+            earliest = min(self._start(seg) for seg in moving)
+            if earliest + delta < 0:
+                raise CapCutError(
+                    f"Moving {where} by {by}s would put a segment before the start of the "
+                    f"timeline; it can move earlier by {_seconds(earliest)}s at most.")
+            limit = max((self._end(seg) for seg in staying), default=0)
+            if earliest + delta < limit:
+                raise CapCutError(
+                    f"Moving by {by}s would run into the segment that ends at {_seconds(limit)}s "
+                    f"on {where}; there is room for {_seconds(earliest - limit)}s.")
+            for seg in moving:
+                seg["target_timerange"]["start"] += delta
+            moved += len(moving)
+        if not moved:
+            raise CapCutError("There is nothing to move"
+                              + ("." if start is None else f" at or after {start}s."))
+        return {"segments_moved": moved, "moved_by": _seconds(delta)}
+
+    def delete(self, refs: list[str], ripple: bool | None = None) -> list[str]:
+        if not refs:
+            raise CapCutError("Give at least one segment to delete.")
         found = [self.find(ref) for ref in refs]
         removed = []
         for track, seg in found:
             if seg not in track["segments"]:
                 continue  # the same segment was listed twice
             track["segments"].remove(seg)
-            if ripple:
+            if self._ripples(track, ripple):
                 self._shift(track, self._end(seg), -seg["target_timerange"]["duration"])
             self._drop_unused_materials(seg)
             removed.append(seg["id"][:8])
@@ -908,12 +1117,27 @@ class Project:
         target["segments"] = segments
         return target
 
-    def set_speed(self, ref: str, speed: float, ripple: bool = True) -> dict:
+    def set_speed(self, ref: str, speed: float | None = None, ripple: bool | None = None,
+                  duration: float | None = None) -> dict:
+        """Play a clip faster or slower, by a speed or by the length it should end up with."""
         track, seg = self.find(ref)
-        self._check_speed(speed)
+        ripple = self._ripples(track, ripple)
         if self._is_still(track, seg) or not seg.get("source_timerange") \
                 or track.get("type") not in ("video", "audio"):
             raise CapCutError("Speed applies to video and audio clips only.")
+        if (speed is None) == (duration is None):
+            raise CapCutError("Give a speed, or the duration the clip should last; not both and "
+                              "not neither.")
+        if duration is not None:
+            wanted = self.us(duration)
+            if wanted <= 0:
+                raise CapCutError("Duration must be greater than 0.")
+            speed = seg["source_timerange"]["duration"] / wanted
+            if not 0.1 <= speed <= 100:
+                raise CapCutError(
+                    f"Lasting {duration}s, this clip would play at {speed:.2f}x its normal speed. "
+                    "Speed must stay between 0.1 and 100; trim the clip or pick another length.")
+        self._check_speed(speed)
         old_length, old_end = seg["target_timerange"]["duration"], self._end(seg)
         length = self._speed_length(seg["source_timerange"]["duration"], float(speed))
         for prop in seg.get("common_keyframes") or []:
@@ -925,6 +1149,7 @@ class Project:
             helper["speed"] = float(speed)
         seg["target_timerange"]["duration"] = length
         self._refit_animations(seg, old_length)
+        self._fit_fade(seg)
         if ripple:
             self._shift(track, old_end, length - old_length, ignore=seg)
         else:
@@ -945,12 +1170,61 @@ class Project:
             self._set_fade(seg, fade_in, fade_out)
         return seg
 
-    def set_transform(self, ref: str, **changes) -> dict:
+    def set_transform(self, ref: str, fit: str | None = None, **changes) -> dict:
         track, seg = self.find(ref)
         if track.get("type") not in ("video", "text", "sticker") or not isinstance(seg.get("clip"), dict):
             raise CapCutError("Only video, photo and text segments can be positioned.")
         self._apply_transform(seg, **changes)
+        if fit is not None:
+            self._fit_frame(track, seg, fit, centre=_unplaced(changes))
         return seg
+
+    def set_track_transform(self, kind: str, track: int, fit: str | None = None,
+                            **changes) -> list[dict]:
+        """Give every segment on one track the same position, size, rotation or opacity."""
+        if kind not in ("video", "text", "sticker"):
+            raise CapCutError("Only video, text and sticker tracks hold segments that can be positioned.")
+        target = self.track(kind, track)
+        changed = [seg for seg in sorted(target["segments"], key=self._start)
+                   if isinstance(seg.get("clip"), dict)]
+        if not changed:
+            raise CapCutError(f"{kind} track {track} has nothing on it to position.")
+        for seg in changed:
+            self._apply_transform(seg, **changes)
+            if fit is not None:
+                self._fit_frame(target, seg, fit, centre=_unplaced(changes))
+        return changed
+
+    def _fit_frame(self, track: dict, seg: dict, fit: str, centre: bool = True) -> None:
+        """Size a clip to sit inside the frame ("fit", bars where the shapes differ) or to
+        cover all of it ("fill", the overhang is cut off). Scale 1 is the fitted size, so
+        covering takes the ratio between the two shapes. The clip goes to the middle of the
+        frame unless the caller placed it."""
+        if fit not in ("fit", "fill"):
+            raise CapCutError('fit must be "fit" (the whole picture, with bars) or "fill" (cover the frame).')
+        material = self._main_material(track, seg)
+        if track.get("type") != "video" or not material:
+            raise CapCutError("Only video and image clips can be fitted to the frame.")
+        canvas = self.content["canvas_config"]
+        width, height = float(material.get("width") or 0), float(material.get("height") or 0)
+        crop = material.get("crop") if isinstance(material.get("crop"), dict) else None
+        if crop and not _uncropped(material):
+            width *= abs(float(crop["upper_right_x"]) - float(crop["upper_left_x"]))
+            height *= abs(float(crop["lower_left_y"]) - float(crop["upper_left_y"]))
+        frame_w, frame_h = float(canvas.get("width") or 0), float(canvas.get("height") or 0)
+        if min(width, height, frame_w, frame_h) <= 0:
+            raise CapCutError("The size of this clip or of the frame is not known, so it cannot be fitted.")
+        scale = 1.0
+        if fit == "fill":
+            # The picture as it sits at scale 1, then turned by its rotation.
+            fitted = min(frame_w / width, frame_h / height)
+            shown_w, shown_h = width * fitted, height * fitted
+            if round(float(seg["clip"].get("rotation") or 0.0) / 90) % 2:
+                shown_w, shown_h = shown_h, shown_w
+            scale = max(frame_w / shown_w, frame_h / shown_h)
+        seg["clip"]["scale"] = {"x": round(scale, 6), "y": round(scale, 6)}
+        if centre:
+            seg["clip"]["transform"].update(x=0.0, y=0.0)
 
     @staticmethod
     def _apply_transform(seg: dict, *, x: float | None = None, y: float | None = None,
@@ -1004,17 +1278,20 @@ class Project:
         targets = list(self.content["tracks"]) if all_tracks else [self.track(kind, track)]
         removed = []
         for target in targets:
-            for edge in (begin, finish):
+            # Each track's own edges: a cut asked for where a clip ends is that place exactly,
+            # not a sliver of the next clip.
+            first, last = self._snap(target, begin), self._snap(target, finish)
+            for edge in (first, last):
                 for seg in list(target["segments"]):
                     if self._start(seg) < edge < self._end(seg):
                         self._split_at(target, seg, edge)
             for seg in list(target["segments"]):
-                if self._start(seg) >= begin and self._end(seg) <= finish:
+                if self._start(seg) >= first and self._end(seg) <= last:
                     target["segments"].remove(seg)
                     self._drop_unused_materials(seg)
                     removed.append(seg["id"][:8])
             if ripple:
-                self._shift(target, finish, begin - finish)
+                self._shift(target, last, first - last)
         return removed
 
     def replace_media(self, ref: str, path: str) -> dict:
@@ -1030,8 +1307,15 @@ class Project:
             raise CapCutError(f"{info.path.name} has no audio in it.")
 
         old_id = seg["material_id"]
+        old_material = self._main_material(track, seg)
         old_length, old_end = seg["target_timerange"]["duration"], self._end(seg)
         material = self._media_material("videos" if kind == "video" else "audios", info)
+        if kind == "video" and old_material and not _uncropped(old_material):
+            # The crop is stored with the file's entry, which the new file does not share.
+            material = self._own_material(material)
+            for key in ("crop", "crop_ratio", "crop_scale"):
+                if key in old_material:
+                    material[key] = copy.deepcopy(old_material[key])
         seg["material_id"] = material["id"]
 
         if info.kind == "photo":
@@ -1073,16 +1357,43 @@ class Project:
             raise CapCutError("The freeze needs a duration greater than 0.")
 
         source = seg["source_timerange"]
-        moment = (source["start"] + (cut - self._start(seg)) * float(seg.get("speed") or 1.0)) / 1e6
-        moment = min(moment, max(material.get("duration", 0) / 1e6 - 0.05, 0))
+        frame = 1_000_000 / self.fps
+        moment = source["start"] + (cut - self._start(seg)) * float(seg.get("speed") or 1.0)
+        # At the clip's very end the frame to hold is its last one, not the first one after it.
+        moment = min(moment, source["start"] + source["duration"] - frame / 2)
+        moment = max(min(moment / 1e6, max(material.get("duration", 0) / 1e6 - 0.05, 0)), 0.0)
+        # Named after the whole path and the file as it is now: two files called shot.mp4, or
+        # one that was replaced, must not write over a still a project already plays.
+        stamp = Path(material["path"])
+        try:
+            found = stamp.stat()
+            identity = f"{stamp}|{found.st_mtime_ns}|{found.st_size}"
+        except OSError:
+            identity = str(stamp)
+        tag = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:8]
         still = (data_dir() / "stills" / self.name
-                 / f"{Path(material['path']).stem}-{int(moment * 1000):08d}.png")
-        extract_frame(material["path"], moment, still, width=None)
+                 / f"{stamp.stem[:40]}-{tag}-{int(moment * 1000):08d}.png")
+        if not still.is_file():
+            extract_frame(material["path"], moment, still, width=None)
 
+        framing = copy.deepcopy(seg.get("clip")) if isinstance(seg.get("clip"), dict) else None
         if self._start(seg) < cut < self._end(seg):
             self._split_at(track, seg, cut)
         _, index = self._track_position(track)
-        return self.add_clip(str(still), track=index, start_us=cut, duration=duration, ripple=True)
+        held = self.add_clip(str(still), track=index, start_us=cut, duration=duration, ripple=True)
+        # The still shows the whole frame of the file, so it takes the clip's position, size,
+        # rotation, opacity and crop: an overlay in a corner stays in its corner while held.
+        if framing is not None:
+            held["clip"] = framing
+            if "uniform_scale" in seg:
+                held["uniform_scale"] = copy.deepcopy(seg["uniform_scale"])
+        if not _uncropped(material):
+            picture = self._own_material(self._main_material(track, held), sharers=1)
+            held["material_id"] = picture["id"]
+            for key in ("crop", "crop_ratio", "crop_scale"):
+                if key in material:
+                    picture[key] = copy.deepcopy(material[key])
+        return held
 
     def relink(self, old: str, new: str) -> dict:
         """Repoint media whose path starts with `old` (a folder or a file) to `new`.
@@ -1262,7 +1573,9 @@ class Project:
         if lead:
             points += [(0.0, 0.0), (lead / 1e6, level)]
         if tail:
-            points += [((length - tail) / 1e6, level), (length / 1e6, 0.0)]
+            if lead + tail < length or not lead:  # fades that meet share the point in the middle
+                points.append(((length - tail) / 1e6, level))
+            points.append((length / 1e6, 0.0))
         self.set_keyframes(ref, "opacity", points)
         material = self._main_material(track, seg)
         if audio and track.get("type") == "video" and material and material.get("has_audio"):
@@ -1279,12 +1592,9 @@ class Project:
         if min(left, top, right, bottom) < 0 or left + right >= 1 or top + bottom >= 1:
             raise CapCutError("Crop amounts are fractions of the picture: each 0 or more, and "
                               "left+right and top+bottom each less than 1.")
-        if self._users(material["id"]) > 1:
-            # The crop lives on the media entry, which clips of the same file share.
-            material = copy.deepcopy(material)
-            material["id"] = schema.new_id()
-            self.materials["videos"].append(material)
-            seg["material_id"] = material["id"]
+        # The crop lives on the media entry, which clips of the same file share.
+        material = self._own_material(material, sharers=1)
+        seg["material_id"] = material["id"]
         material["crop"] = {
             "upper_left_x": left, "upper_left_y": top,
             "upper_right_x": 1 - right, "upper_right_y": top,
@@ -1294,6 +1604,15 @@ class Project:
         material["crop_ratio"] = "free"
         material["crop_scale"] = 1.0
         return seg
+
+    def _own_material(self, material: dict, sharers: int = 0) -> dict:
+        """A media entry for one clip alone: a copy when more than `sharers` clips use it."""
+        if self._users(material["id"]) <= sharers:
+            return material
+        own = copy.deepcopy(material)
+        own["id"] = schema.new_id()
+        self.materials["videos"].append(own)
+        return own
 
     def set_background(self, ref: str, blur: float | None = None, color: str | None = None) -> dict:
         """Fill the area a clip leaves empty with a blurred copy of itself or a colour."""
@@ -1507,6 +1826,10 @@ class Project:
             }
             defaults = {"x": 0.0, "y": 0.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0}
             out.update({k: round(v, 3) for k, v in placement.items() if v != defaults[k]})
+            flip = clip.get("flip") if isinstance(clip.get("flip"), dict) else {}
+            mirrored = [side for side in ("horizontal", "vertical") if flip.get(side)]
+            if mirrored:
+                out["flipped"] = mirrored
         return out
 
     def frame_source(self, seconds: float) -> tuple[str, float] | None:
@@ -1548,29 +1871,55 @@ class Project:
             track.get("segments", []).sort(key=self._start)
         self.content["duration"] = self.duration_us()
 
-    def save(self) -> None:
+    def save(self) -> bool:
         """Write the project, keeping the version it replaces for undo.
 
-        Inside a batch nothing is written yet: the batch writes once when all its edits are done.
+        Returns False when the edit changed nothing, in which case nothing is written and no
+        undo step is spent. Inside a batch nothing is written yet: the batch writes once when
+        all its edits are done.
         """
         self._normalise()
         session = _SESSION.get()
         if session is not None and session.project is self:
             session.dirty = True
-            return
-        self._write()
+            return True
+        return self._write()
 
-    def _write(self) -> None:
+    def _write(self) -> bool:
         self._require_writable()
         self._normalise()
+        payload = _encode(self.content)  # before anything is touched: a bad number stops here
+        self._require_unchanged_on_disk()
+        if not self._new_bin_entries and not self._relinked and self._on_disk_is(payload):
+            return False
         self._keep_version(self._backup_dir(), MAX_BACKUPS)
+        self._write_content(payload)
         for stale in _versions(self._backup_dir() / "redo"):
             stale.unlink(missing_ok=True)  # a new edit ends the chance to redo
-        self._write_content()
         self._ensure_cover()
+        return True
 
-    def _write_content(self) -> None:
-        payload = _encode(self.content)
+    def _require_unchanged_on_disk(self) -> None:
+        """Refuse to write over a project that was saved by someone else since it was read.
+
+        An edit can take minutes (a transcription, a voice-over). If the user opens the project
+        in CapCut, changes it and closes it in that time, the copy in memory is out of date and
+        writing it would take their work away without a trace.
+        """
+        if self._stamp is not None and _disk_stamp(self.folder) != self._stamp:
+            raise CapCutError(
+                f"'{self.name}' was changed on disk while this edit was being prepared (saved by "
+                "CapCut or another program). Nothing was written, so that work is safe. Call "
+                "get_timeline to see the project as it is now, then make the edit again.")
+
+    def _on_disk_is(self, payload: bytes) -> bool:
+        try:
+            return all(file.read_bytes() == payload for file in _content_files(self.folder))
+        except OSError:
+            return False
+
+    def _write_content(self, payload: bytes | None = None) -> None:
+        payload = _encode(self.content) if payload is None else payload
         mirrors = _mirror_files(self.folder, _id_tag(self.content))
         for file in _content_files(self.folder):
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -1582,6 +1931,7 @@ class Project:
         self._backup_dir().mkdir(parents=True, exist_ok=True)
         _write_bytes(self._backup_dir() / LAST_WRITTEN, payload)
         self._update_meta()
+        self._stamp = _disk_stamp(self.folder)
 
     # -- stored versions: undo, redo, checkpoints ------------------------------------
 
@@ -1591,7 +1941,7 @@ class Project:
         folder.mkdir(parents=True, exist_ok=True)
         stem = label or f"{datetime.now():%Y%m%d-%H%M%S-%f}"
         target = folder / f"{stem}.{_id_tag(self.content)}.json.gz"
-        target.write_bytes(gzip.compress(current.read_bytes(), compresslevel=5))
+        _write_bytes(target, gzip.compress(current.read_bytes(), compresslevel=5))
         if limit:
             for old in _versions(folder)[:-limit]:
                 old.unlink(missing_ok=True)
@@ -1616,10 +1966,40 @@ class Project:
         return [path for path in _versions(folder) if self._is_mine(path)]
 
     def _outline(self) -> list:
-        """What is on the timeline, in a form that ignores how CapCut happens to store it."""
-        return [(track.get("type"), [self._describe_segment(track, s)
-                                     for s in sorted(track["segments"], key=self._start)])
-                for track in self.content["tracks"] if track.get("segments")]
+        """What is on the timeline, in a form that ignores how CapCut happens to store it.
+
+        Used to tell whether the user changed the project in CapCut. It has to see the changes
+        people actually make there, restyled text, a moved keyframe, another frame size, and
+        not only clips coming and going, or an undo would take such work back unannounced.
+        """
+        canvas = self.content.get("canvas_config") or {}
+        tracks = []
+        for track in self.content["tracks"]:
+            if not track.get("segments"):
+                continue
+            entries = []
+            for seg in sorted(track["segments"], key=self._start):
+                entry = self._describe_segment(track, seg)
+                entry["keyframes"] = [
+                    (prop.get("property_type"),
+                     [(f.get("time_offset"), [round(float(v), 4) for v in f.get("values") or []])
+                      for f in sorted(prop.get("keyframe_list", []), key=lambda f: f.get("time_offset", 0))])
+                    for prop in seg.get("common_keyframes") or []]
+                material = self._main_material(track, seg)
+                if track.get("type") == "text" and material:
+                    style = schema.text_style_of(material)
+                    style.pop("font_path", None)  # CapCut fills in its default font by itself
+                    entry["style"] = style
+                elif material is None:
+                    found = self.find_material(seg.get("material_id", ""))
+                    if found:
+                        entry["settings"] = [(p.get("name"), round(float(p.get("value", 0)), 4))
+                                             for p in found[1].get("adjust_params") or []]
+                        if found[1].get("type") == "filter":
+                            entry["intensity"] = round(float(found[1].get("value", 1.0)), 4)
+                entries.append(entry)
+            tracks.append((track.get("type"), entries))
+        return [(canvas.get("width"), canvas.get("height")), tracks]
 
     def changed_outside(self) -> bool:
         """True when the timeline differs from what this server last wrote: edited in CapCut since."""
@@ -1647,9 +2027,12 @@ class Project:
         if outside:
             # The project was also edited in CapCut after the server's last change. Undo takes
             # that work back too, so keep a copy that a later edit cannot push out of reach.
-            name = f"auto before-undo {datetime.now():%Y%m%d-%H%M%S}"
+            name = f"{AUTO_CHECKPOINT} {datetime.now():%Y%m%d-%H%M%S}"
             self._keep_version(history / "checkpoints", label=name)
-            automatic = [p for p in self._mine(history / "checkpoints") if _label_of(p).startswith("auto ")]
+            # Only names of exactly this form: a checkpoint the user called "auto captions"
+            # is theirs and stays.
+            automatic = [p for p in self._mine(history / "checkpoints")
+                         if re.fullmatch(re.escape(AUTO_CHECKPOINT) + r" \d{8}-\d{6}", _label_of(p))]
             for old in sorted(automatic, key=lambda p: p.stat().st_mtime)[:-MAX_AUTO_CHECKPOINTS]:
                 old.unlink(missing_ok=True)
             result.update(changed_in_capcut=True, checkpoint=name, note=(
@@ -1695,10 +2078,11 @@ class Project:
         """Keep the project as it is now under a name. Checkpoints are never rotated away."""
         label = self._checkpoint_label(name)
         folder = self._backup_dir() / "checkpoints"
-        for existing in self._mine(folder):
-            if _label_of(existing).lower() == label.lower():
-                existing.unlink(missing_ok=True)  # same name: the newer state replaces it
-        self._keep_version(folder, label=label)
+        older = [p for p in self._mine(folder) if _label_of(p).lower() == label.lower()]
+        written = self._keep_version(folder, label=label)
+        for existing in older:  # same name: the newer state replaces it, once it is safely stored
+            if existing != written:
+                existing.unlink(missing_ok=True)
         return {"checkpoint": label, "duration": _seconds(self.duration_us())}
 
     def restore_checkpoint(self, name: str) -> dict:
@@ -1792,6 +2176,10 @@ class Project:
                 pass
 
 
+def _unplaced(changes: dict) -> bool:
+    return changes.get("x") is None and changes.get("y") is None
+
+
 def _keyframe_at(frames: list[dict], offset: int) -> dict:
     """A new keyframe at `offset` with the value the animation has there (straight-line between
     its neighbours, holding the first or last value outside them). `frames` is sorted by time."""
@@ -1864,9 +2252,18 @@ def _renew_timeline_id(folder: Path) -> None:
             timeline["id"] = new
     _write_json(index_path, index)
 
-    for file in _content_files(folder):
-        content = _read_json(file)
-        if content.get("id") == old:
+    # Every copy of the timeline gets the new id, CapCut's mirror files (template-2.tmp)
+    # included: left with the old id they would no longer be recognised as this project's and
+    # would keep the timeline as it was when copied, for a build that reads them first.
+    files = _content_files(folder)
+    for place in sorted({file.parent for file in files}):
+        files += [path for path in place.glob("template*.tmp") if path not in files]
+    for file in files:
+        try:
+            content = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(content, dict) and content.get("id") == old:
             content["id"] = new
             _write_json(file, content)
     layout_path = folder / "timeline_layout.json"
