@@ -129,6 +129,15 @@ def test_a_silence_left_open_at_the_end_runs_to_the_end_of_the_range():
     assert analysis._parse_silences(tags, 10.0) == []
 
 
+def test_silence_lines_are_read_as_ffmpeg_9_prints_them():
+    # FFmpeg 9 names the filter instance at the start of the line, not the filter.
+    log = ("    title           : silence_start: 0.2\n"
+           "[Parsed_silencedetect_0 @ 0000023ab0265b80] silence_start: 0.999955\n"
+           "[Parsed_silencedetect_0 @ 0000023ab0265b80] silence_end: 2 | silence_duration: 1.000045\n")
+    assert analysis._parse_silences(log, 3.0) == [(0.999955, 2.0)]
+    assert analysis._parse_silences("    comment         : [Parsed_silencedetect_0 @ 0x1] silence_end: 9\n", 10.0) == []
+
+
 def test_silence_needs_audio(clips):
     with pytest.raises(CapCutError, match="no audio track"):
         detect_silence(clips["cuts.mp4"])

@@ -30,6 +30,9 @@ relied on before; these are closed:
 
 ### Fixed
 
+- **No silence was found with FFmpeg 9.** It labels its silence lines differently from
+  FFmpeg 8, and the stricter reading of those lines (see Security) only knew the old label, so
+  `analyze_media`, `cut_silence` and `duck_audio` with `speech_only` saw none.
 - **Subtitles whose lines touch were refused.** A caption was placed by its start and its
   length, which rounds to the frame grid twice, so a caption could run one frame into the next
   one that begins exactly where it ends, as the lines of most `.srt` files do. Both ends are

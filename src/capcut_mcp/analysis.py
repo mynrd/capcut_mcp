@@ -85,8 +85,11 @@ def detect_silence(path, *, start: float = 0.0, end: float | None = None,
 
 # Only lines the filter itself logs. The same log also carries the file's own tags (title,
 # comment), and a file must not be able to announce silences, and so cuts, through those.
+# FFmpeg up to 8 names the filter "silencedetect" at the start of the line; FFmpeg 9 names the
+# instance, "Parsed_silencedetect_0".
 _SILENCE_EVENT = re.compile(
-    r"^\[silencedetect @ [^\]\n]*\] silence_(start|end):\s*([-+0-9.eE]+|-?inf|nan)", re.MULTILINE)
+    r"^\[(?:Parsed_)?silencedetect(?:_\d+)? @ [^\]\n]*\] silence_(start|end):\s*([-+0-9.eE]+|-?inf|nan)",
+    re.MULTILINE)
 
 
 def _parse_silences(stderr: str, span: float) -> list[tuple[float, float]]:
